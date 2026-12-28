@@ -8,6 +8,7 @@
 #include <services/globaltimeservice.h>
 #include <services/diskservice.h>
 #include <services/partservice.h>
+#include <services/bootcmd.h>
 #include <stdio.h>
 #include <stb.h>
 
@@ -1696,33 +1697,52 @@ static void automount_disk(disk_t *disk)
                         e->name);
                 continue;
             }
+            bool is_root = bootcmd_is_root_partition(disk, e);
             char src[64], tgt[80];
             snprintf(src, sizeof(src), "/dev/%s", e->name);
-            snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
-            vfsdev_ensure_dir(tgt);
+            if (is_root)
+                strcpy(tgt, "/");
+            else {
+                snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
+                vfsdev_ensure_dir(tgt);
+            }
             int r = -ENODEV;
             if (hint)
                 r = vfs_mount(src, tgt, hint, 0, NULL);
             if (r != 0)
                 r = vfs_mount(src, tgt, NULL, 0, NULL);
-            if (r == 0)
+            if (r == 0) {
                 kprintf(0, "[vfs] automount %s on %s (%s)\n\r", src, tgt,
                         part_scheme_name(info.scheme));
-            else
+                if (is_root) {
+                    bootcmd_set_root_mounted(true);
+                    kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
+                }
+            } else
                 kprintf(0, "[vfs] %s: no filesystem recognized (%d)\n\r",
                         e->name, r);
         }
         return;
     }
     {
+        bool is_root = bootcmd_is_root_disk(disk);
         char src[64], tgt[80];
         snprintf(src, sizeof(src), "/dev/%s", disk->name);
-        snprintf(tgt, sizeof(tgt), "/mnt/%s", disk->name);
-        vfsdev_ensure_dir(tgt);
+        if (is_root)
+            strcpy(tgt, "/");
+        else {
+            snprintf(tgt, sizeof(tgt), "/mnt/%s", disk->name);
+            vfsdev_ensure_dir(tgt);
+        }
         int r = vfs_mount(src, tgt, NULL, 0, NULL);
-        if (r == 0)
+        if (r == 0) {
             kprintf(0, "[vfs] automount %s on %s (whole disk)\n\r", src,
                     tgt);
+            if (is_root) {
+                bootcmd_set_root_mounted(true);
+                kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
+            }
+        }
     }
 }
 
@@ -1758,4 +1778,13 @@ void vfs_init(void)
         automount_disk(coll.disks[i]);
     kprintf(0, "[vfs] mounts:\n\r");
     vfs_mount_list(log_mount_cb, NULL);
+    if (bootcmd_root_mounted()) {
+        struct vfs_stat st;
+        if (vfs_stat("/dev", &st) != 0)
+            vfs_mkdir("/dev", 0755);
+        int r = vfs_mount("devfs", "/dev", "devfs", 0, NULL);
+        if (r == 0)
+            kprintf(0, "[vfs] devfs mounted on /dev\n\r");
+        vfs_chdir("/");
+    }
 }
