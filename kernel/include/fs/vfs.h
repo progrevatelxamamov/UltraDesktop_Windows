@@ -163,6 +163,8 @@ struct file_operations {
                   uint64_t *new_pos);
     int (*iterate)(struct vfs_file *file, void *ctx, vfs_filldir_t filldir);
     int (*fsync)(struct vfs_file *file);
+    /* Готовность к poll(2)/epoll: биты Linux POLLIN/POLLOUT/POLLERR/POLLHUP. */
+    unsigned (*poll)(struct vfs_file *file, unsigned events);
 };
 
 struct super_operations {
@@ -242,6 +244,8 @@ struct vfs_fs_type {
 extern struct vfs_fs_type vfs_fs_devfs_type;
 extern struct vfs_fs_type vfs_fs_ext4_type;
 extern struct vfs_fs_type vfs_fs_fat_type;
+extern struct vfs_fs_type vfs_fs_tmpfs_type;
+extern struct vfs_fs_type vfs_fs_ramfs_type;
 
 typedef void (*vfs_mount_cb_t)(const char *source, const char *target,
                                const char *fstype, uint32_t flags, void *ctx);

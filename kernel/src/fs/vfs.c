@@ -1766,6 +1766,8 @@ void vfs_init(void)
     vfs_register_fs(&vfs_fs_devfs_type);
     vfs_register_fs(&vfs_fs_ext4_type);
     vfs_register_fs(&vfs_fs_fat_type);
+    vfs_register_fs(&vfs_fs_tmpfs_type);
+    vfs_register_fs(&vfs_fs_ramfs_type);
     if (disk_get_count() == 0)
         diskservice_init();
     vfs_lock();
@@ -1797,5 +1799,15 @@ void vfs_init(void)
         if (r == 0)
             kprintf(0, "[vfs] devfs mounted on /dev\n\r");
         vfs_chdir("/");
+    }
+    /* настоящий tmpfs для /dev/shm (shm_open по-прежнему идёт через
+       реестр memfd в syscall.c, а обычные файлы - через tmpfs) */
+    {
+        struct vfs_stat st;
+        if (vfs_stat("/dev/shm", &st) != 0)
+            vfs_mkdir("/dev/shm", 0777);
+        int r = vfs_mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=256M");
+        if (r == 0)
+            kprintf(0, "[vfs] tmpfs mounted on /dev/shm\n\r");
     }
 }

@@ -573,6 +573,11 @@ void nvidia_disp_cursor_image(int head, const uint32_t *pixels);
 void nvidia_disp_cursor_point(int head, int x, int y);
 int nvidia_disp_head_milli_hz(const struct nvidia_card *card, int head);
 bool nvidia_disp_lit(void);
+/* Второй экран (головка 1) для CardBlit: VRAM-окно, размер растра; ноль,
+   если второй экран не зажёгся. */
+volatile uint8_t *nvidia_second_fb(uint32_t *w_out, uint32_t *h_out);
+/* Первый экран (головка 0): кадр NV_VRAM_FIRST для CardBlit-презента WM. */
+volatile uint8_t *nvidia_first_fb(uint32_t *w_out, uint32_t *h_out);
 
 struct nvidia_chan_test nvidia_gsp_channel_test(const struct nvidia_card *card,
                                                 nvidia_log_fn log);

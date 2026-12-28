@@ -7,6 +7,7 @@
 #include <scheduler/scheduler.h>
 #include <services/inoutservice.h>
 #include <services/netservice.h>
+#include <gfx/wm.h>
 #include <stb.h>
 
 #define VFSDEV_REG_MAX (1024 * 1024)
@@ -21,7 +22,8 @@ enum vfsdev_kind {
     KIND_CHAR_GENERIC,
     KIND_BLOCK,
     KIND_INPUT,
-    KIND_NET
+    KIND_NET,
+    KIND_WINDOW
 };
 
 struct vfsdev_node {
@@ -237,6 +239,7 @@ static const struct file_operations devfs_reg_fops;
 static const struct file_operations devfs_block_fops;
 static const struct file_operations devfs_input_fops;
 static const struct file_operations devfs_net_fops;
+static const struct file_operations devfs_window_fops;
 
 static const struct file_operations *node_fops(struct vfsdev_node *node)
 {
@@ -259,6 +262,8 @@ static const struct file_operations *node_fops(struct vfsdev_node *node)
         return &devfs_input_fops;
     case KIND_NET:
         return &devfs_net_fops;
+    case KIND_WINDOW:
+        return &devfs_window_fops;
     default:
         return &devfs_char_fops;
     }
@@ -854,6 +859,14 @@ static const struct file_operations devfs_net_fops = {
     .write = devfs_net_write,
 };
 
+/* /dev/window: кадры и события окон программ Linux (src/gfx/window_dev.c). */
+static const struct file_operations devfs_window_fops = {
+    .read = udwin_dev_read,
+    .write = udwin_dev_write,
+    .release = udwin_dev_release,
+    .poll = udwin_dev_poll,
+};
+
 static int devfs_statfs(struct vfs_super *sb, struct vfs_statfs *st)
 {
     (void)sb;
@@ -907,6 +920,9 @@ static int devfs_mount_fn(struct vfs_mount *mnt, const char *source,
     if (n)
         node_attach(s_dev_node, n);
     n = node_new("console", KIND_CONSOLE, 0666);
+    if (n)
+        node_attach(s_dev_node, n);
+    n = node_new("window", KIND_WINDOW, 0666);
     if (n)
         node_attach(s_dev_node, n);
     s_input_node = node_new("input", KIND_DIR, 0755);

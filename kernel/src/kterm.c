@@ -14,6 +14,7 @@
 #include <elf/elf.h>
 #include <drv/nvidia.h>
 #include <mm/malloc.h>
+#include <gfx/wm.h>
 #include <string.h>
 
 extern uint64_t get_avalible_display_count(void);
@@ -880,6 +881,7 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  ps           - List processes\n\r");
         all_displays_kprint("  exec <path>  - Run ELF userspace program\n\r");
         all_displays_kprint("  gpu [state|vbios|layout|fwsec yes|gsp yes|outputs|second yes|engines|chan|ce|cursor] - NVIDIA/GSP\n\r");
+        all_displays_kprint("  gfx demo     - Window manager/compositor demo (ESC exits)\n\r");
     } else if (str_starts_with(cmd, "ps")) {
         cmd_ps();
     } else if (str_starts_with(cmd, "exec")) {
@@ -921,6 +923,9 @@ static void execute_command(const char *cmd) {
         const char *arg = cmd + 3;
         while (*arg == ' ') arg++;
         cmd_gpu(arg);
+    } else if (str_starts_with(cmd, "gfx")) {
+        /* Демо менеджера синхронно: пока оно идёт, события ввода его. */
+        udgfx_demo();
     } else {
         all_displays_kprint("Unknown command: %s (type 'help' for commands)\n\r", cmd);
     }

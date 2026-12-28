@@ -6,7 +6,11 @@
 *.iso
 *.hdd
 *.img
-# NVIDIA GSP firmware payload: place the files locally (see osdata/README.md),
-# they are too large to commit.
-/osdata/firmware/nvidia/*.bin
-/osdata/firmware/nvidia/*/*.bin
+# NVIDIA GSP firmware 570.144 лежит в git (osdata/firmware/nvidia/), см. osdata/README.md.
+# userprogs binaries: built into osdata/bin by `make -C userprogs`
+/osdata/bin/*
+!/osdata/bin/.gitkeep
+# X11-стек должен быть в .img из коробки (make -C userprogs требует X11 dev):
+# sh (popen для xkbcomp) и мост udx11 лежат в git, Makefile их пересобирает.
+!/osdata/bin/sh
+!/osdata/bin/udx11

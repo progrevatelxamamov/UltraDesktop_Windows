@@ -699,6 +699,17 @@ void nvidia_gsp_autoboot_thread(void *arg)
                          second.height);
         else if (second.problem)
             klog_loginfo("[nvidia] второй монитор: %s\n\r", second.problem);
+        /* CardBlit: проверяем CE-копировщик и разрешаем им презент WM.
+           `gpu ce off` в kterm возвращает вывод на процессор. */
+        struct nvidia_ce_test ce =
+            nvidia_gsp_copy_test(card, nvidia_klog_line);
+        if (ce.ok) {
+            const char *err = nvidia_ce_set_present(true);
+            klog_loginfo("[nvidia] CardBlit: %s\n\r",
+                         err ? err : "копировщик в презенте WM");
+        } else if (ce.problem) {
+            klog_loginfo("[nvidia] CardBlit недоступен: %s\n\r", ce.problem);
+        }
     }
     sched_thread_exit();
 }

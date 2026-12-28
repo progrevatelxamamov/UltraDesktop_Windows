@@ -47,7 +47,23 @@ struct thread_struct {
     struct process *process;
     uint64_t       fs_base;
     uint64_t       gs_base;
+    uint64_t       clear_tid_addr; /* CLONE_CHILD_CLEARTID / set_tid_address */
+    uint64_t       sig_blocked;    /* маска заблокированных сигналов потока */
+    uint64_t       rseq_addr;      /* rseq(): область restartable sequences */
+    uint32_t       rseq_len;
+    uint32_t       rseq_flags;
+    uint64_t       affinity;       /* sched_setaffinity: 0 = все CPU */
+    uint64_t       robust_head;    /* set_robust_list: голова списка */
     bool           process_detached;
+    uint64_t       saved_regs[17]; /* снимок syscall_regs (ptrace GETREGS) */
+    bool           regs_dirty;     /* SETREGS изменил saved_regs: применить на входе */
+    bool           ptrace_syscall; /* PTRACE_SYSCALL: стоп на входе/выходе сисколла */
+    uint64_t       last_syscall_nr;
+    uint32_t       ptrace_options; /* PTRACE_SETOPTIONS (bit0 = TRACESYSGOOD) */
+    bool           ptrace_singlestep; /* PTRACE_SINGLESTEP: выставлен TF, ждём #DB */
+    bool           restart_pending;   /* SA_RESTART: перезапуск сисколла после sigreturn */
+    uint64_t       restart_nr;
+    uint64_t       ns_tid;         /* tid в pid-namespace процесса (0 = как глобальный) */
 
     thread_t *ready_next;
     thread_t *ready_prev;
@@ -69,6 +85,14 @@ uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rs
 void sched_terminate_current(void);
 
 void sched_sleep_ms(uint64_t ms);
+void sched_block_current(void);
+bool sched_block_current_until(uint64_t deadline_ns);
+void sched_wake_thread(thread_t *t);
+void sched_wake_process_threads(struct process *p);
+/* sys_signals.c: если потоку из user-режима пора доставить сигнал,
+   переписывает его interrupt_frame (вызывается из sched_tick). */
+void signal_tick_hook(thread_t *cur, struct interrupt_frame *frame);
+void sched_terminate_process_threads(struct process *p);
 
 void sched_yield(void);
 

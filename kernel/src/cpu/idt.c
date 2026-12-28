@@ -11,6 +11,7 @@
 #include <process/process.h>
 #include <services/hal_apic.h>
 #include <services/irqservice.h>
+#include <syscall/syscall.h>
 
 static const char *exception_names[32] = {
     [0]  = "Divide Error",
@@ -50,6 +51,31 @@ void exception_handler(struct interrupt_frame *f) {
     }
 
     if (f->vector == 29) return;
+
+    /* #DB (1) и #BP (3) в user-пространстве: трассировка/обычный SIGTRAP,
+       вместо общего panic-halt ниже. */
+    if ((f->vector == 1 || f->vector == 3) && (f->cs & 3) == 3) {
+        thread_t *cur = sched_get_current();
+        if (cur && cur->process && !cur->process->exited) {
+            struct process *pr = cur->process;
+            f->rflags &= ~0x100ull; /* снять TF, иначе немедленный #DB снова */
+            if (f->vector == 1 && cur->ptrace_singlestep) {
+                cur->ptrace_singlestep = false;
+                if (pr->ptrace_tracer) {
+                    pr->stopped = true;
+                    pr->ptrace_stopped = true;
+                    pr->stop_signal = 5; /* SIGTRAP */
+                    pr->stop_reported = false;
+                    struct process *tr = process_by_pid(pr->ptrace_tracer);
+                    if (tr)
+                        sched_wake_process_threads(tr);
+                }
+                return;
+            }
+            signal_send_to_process(pr, 5, -128 /* SI_KERNEL */, 0, 0, 0);
+            return;
+        }
+    }
 
     if ((f->vector == 14 || f->vector == 13) && (f->cs & 3) == 3) {
         thread_t *cur = sched_get_current();
