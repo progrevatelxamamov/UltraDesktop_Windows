@@ -83,6 +83,7 @@ void register_driver(driver_t *drv) {
 
     if (free_slot < 0) return;
 
+    drv->name[DRV_NAME_MAX - 1] = '\0';
     drivers[free_slot] = drv;
 
     if (first_init) return;
@@ -147,24 +148,20 @@ void match_driver(device_t *dev) {
 
         klog_loginfo("Driver probe and start: %s\n\r", driverc->name);
         if (dev->ops) {
-            if (dev->ops->probe) {
-                dev->ops->probe(dev);
+            if (dev->ops->probe && dev->ops->probe(dev) != 0) {
+                failed = true;
+            } else {
                 dev->state = DEV_STATE_PROBED;
-
-                if (dev->ops->start) {
-                    dev->ops->start(dev);
+                if (dev->ops->start && dev->ops->start(dev) != 0) {
+                    failed = true;
+                    if (dev->ops->remove) dev->ops->remove(dev);
+                } else {
                     dev->state = DEV_STATE_STARTED;
                 }
-            } else if (dev->ops->start) {
-                dev->ops->start(dev);
-                dev->state = DEV_STATE_STARTED;
-            } else {
-                dev->state = DEV_STATE_STARTED;
             }
         } else {
             failed = true;
         }
-
         if (failed) {
             dev->state  = DEV_STATE_FAILED;
             dev->ops    = NULL;

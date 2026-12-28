@@ -2,11 +2,10 @@
 
 #include "drv/drivers/rtl8168.h"
 #include <mm/pmm.h>
+#include <mm/vmm.h>
 #include <stb.h>
 #include <limine.h>
 #include <netif/etharp.h>
-
-extern struct limine_hhdm_request dump_of_hhdm_request;
 
 __attribute__((weak)) const uint8_t yvak_rtl8168h_fw[1] = { 0 };
 __attribute__((weak)) const uint8_t yvak_rtl8168h_fw_end[1] = { 0 };
@@ -91,7 +90,10 @@ uint32_t rtl8168_get_device_count(void) {
 /* ========================================================================= */
 
 static inline void *phys_to_virt(uint64_t phys) {
-    return (void *)(phys + dump_of_hhdm_request.response->offset);
+    uint64_t hhdm = pmm_get_hhdmoffset();
+    if (!hhdm) return NULL;
+    if (phys >= hhdm) return (void *)(uintptr_t)phys;
+    return (void *)(uintptr_t)(hhdm + phys);
 }
 
 static inline void pause_us(uint32_t us) {
@@ -545,29 +547,27 @@ static int rtl8168_init_device(device_t *dev) {
         return -1;
     }
 
-    /* Берем свободный слот из пула */
     rtl8168_dev_t *n = &s_dev_pool[s_dev_count];
+    memset(n, 0, sizeof(*n));
     n->dev_id = (uint8_t)s_dev_count;
 
     kprintf(0, "[rtl8168] Probing device #%d on PCI %02x:%02x.%x\n\r",
             n->dev_id, dev->bus_num, dev->slot, dev->func);
 
-    /* Читаем BAR2 (offset 0x18) через PCI конфигурацию */
-    uint32_t bar2_low = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x18);
-    if (bar2_low & 1) {
+    if (dev->bars[2] & 0x1u) {
         kprintf(0, "[rtl8168] BAR2 is I/O port, MMIO expected. Skipping.\n\r");
         return -1;
     }
 
-    uint64_t mmio_phys = bar2_low & ~0x0FULL;
+    uint64_t mmio_phys = pci_bar_address(dev, 2);
+    if (!mmio_phys) return -1;
 
-    /* Включаем Bus Master (бит 2) и Memory Space (бит 1) в PCI Command Register (offset 0x04) */
     uint32_t pci_cmd = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x04);
     pci_cmd |= (1U << 2) | (1U << 1);
     pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04, pci_cmd);
 
-    /* Маппим MMIO регистры карты */
-    volatile uint8_t *mmio_virt = (volatile uint8_t *)mmio_phys + pmm_get_hhdmoffset();
+    volatile uint8_t *mmio_virt = (volatile uint8_t *)vmm_map_mmio(mmio_phys, PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE | PTE_WRITE_THROUGH);
     if (!mmio_virt) {
         kprintf(0, "[rtl8168] Failed to map MMIO (0x%lx).\n\r", mmio_phys);
         return -1;
@@ -609,19 +609,27 @@ static int rtl8168_init_device(device_t *dev) {
     rtl8168_load_firmware(n);
     setup_phy(n);
 
-    /* Выделяем персональные страницы DMA под дескрипторы и буферы */
-    n->rx_phys = (uint64_t)pmm_alloc(1);
-    n->tx_phys = (uint64_t)pmm_alloc(1);
-    n->rx_data_phys = (uint64_t)pmm_alloc(RTL8168_DATA_PAGES);
-    n->tx_data_phys = (uint64_t)pmm_alloc(RTL8168_DATA_PAGES);
+    n->rx_phys = (uint64_t)(uintptr_t)pmm_alloc(1);
+    n->tx_phys = (uint64_t)(uintptr_t)pmm_alloc(1);
+    n->rx_data_phys = (uint64_t)(uintptr_t)pmm_alloc(RTL8168_DATA_PAGES);
+    n->tx_data_phys = (uint64_t)(uintptr_t)pmm_alloc(RTL8168_DATA_PAGES);
 
     if (!n->rx_phys || !n->tx_phys || !n->rx_data_phys || !n->tx_data_phys) {
+        if (n->rx_phys) pmm_free((void *)(uintptr_t)n->rx_phys, 1);
+        if (n->tx_phys) pmm_free((void *)(uintptr_t)n->tx_phys, 1);
+        if (n->rx_data_phys) pmm_free((void *)(uintptr_t)n->rx_data_phys, RTL8168_DATA_PAGES);
+        if (n->tx_data_phys) pmm_free((void *)(uintptr_t)n->tx_data_phys, RTL8168_DATA_PAGES);
         kprintf(0, "[rtl8168] DMA Allocation failed.\n\r");
         return -1;
     }
 
     n->rx_ring = (volatile rtl8168_desc_t *)phys_to_virt(n->rx_phys);
     n->tx_ring = (volatile rtl8168_desc_t *)phys_to_virt(n->tx_phys);
+    if (!n->rx_ring || !n->tx_ring ||
+        !phys_to_virt(n->rx_data_phys) || !phys_to_virt(n->tx_data_phys)) {
+        kprintf(0, "[rtl8168] DMA Allocation failed.\n\r");
+        return -1;
+    }
 
     for (int i = 0; i < RTL8168_RING_SIZE; ++i) {
         n->rx_ring[i].address = n->rx_data_phys + (uint64_t)i * RTL8168_BUF_SIZE;

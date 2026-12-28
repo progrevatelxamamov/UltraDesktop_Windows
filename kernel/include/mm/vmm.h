@@ -7,7 +7,7 @@
 
 struct page_table {
     uint64_t data[512];
-} __attribute__((packed));
+};
 
 #define PTE_PRESENT         (1ULL << 0)
 #define PTE_WRITABLE        (1ULL << 1)
@@ -18,7 +18,7 @@ struct page_table {
 #define PTE_DIRTY           (1ULL << 6)
 #define PTE_HUGE            (1ULL << 7)
 #define PTE_GLOBAL          (1ULL << 8)
-#define PTE_NX              (1ULL << 63)  /* no-execute (needed EFER.NXE) */
+#define PTE_NX              (1ULL << 63)  
 
 #define PTE_PAT             (1ULL << 7)
 #define PTE_PAT_PDE         (1ULL << 12)
@@ -60,8 +60,9 @@ static inline void write_cr3(uint64_t phys_pml4)
 
 struct page_table* get_kernel_pml4(void);
 void vmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);
-void vmm_map_page(struct page_table* pml4, uint64_t phys, uint64_t virt, uint64_t flags);
-void vmm_unmap_page(struct page_table *pml4, uint64_t virt);
+int vmm_map_page(struct page_table* pml4, uint64_t phys, uint64_t virt, uint64_t flags);
+int vmm_unmap_page(struct page_table *pml4, uint64_t virt);
+void *vmm_map_mmio(uint64_t phys, size_t size, uint64_t flags);
 
 
 #endif

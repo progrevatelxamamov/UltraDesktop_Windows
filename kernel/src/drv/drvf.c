@@ -106,6 +106,18 @@ uint64_t pci_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
     return ~mask + 1ull;
 }
 
+uint64_t pci_bar_address(const device_t *dev, int bar_idx)
+{
+    if (!dev || bar_idx < 0 || bar_idx >= DRV_MAX_BARS) return 0;
+    uint32_t raw = dev->bars[bar_idx];
+    if (raw == 0) return 0;
+    if (raw & 0x1u) return raw & ~0x3u;
+    uint64_t addr = raw & ~0xFULL;
+    if (((raw & 0x6u) == 0x4u) && bar_idx + 1 < DRV_MAX_BARS)
+        addr |= (uint64_t)dev->bars[bar_idx + 1] << 32;
+    return addr;
+}
+
 enum device_type pci_classify(uint8_t class_code, uint8_t subclass,
                                      uint8_t prog_if)
 {

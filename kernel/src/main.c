@@ -357,7 +357,8 @@ void kmain(void) {
     klog_loginfo("Virtual Memory Manager successfully started!\n\r");
 
     klog_loginfo("Testing Physical Memory Manager...\n\r");
-    uint64_t pestpage = (uint64_t)pmm_alloc(1);
+    uint64_t pestpage = (uint64_t)(uintptr_t)pmm_alloc(1);
+    if (!pestpage) hcf();
     struct page_table* pest_obj = (struct page_table*)(pestpage + hhdm_request.response->offset);
     pest_obj->data[0] = 123456;
     klog_loginfo("Value, %d\n\r", pest_obj->data[0]);
@@ -369,8 +370,9 @@ void kmain(void) {
     }
 
     klog_loginfo("Testing Virtual Memory Manager...\n\r");
-    uint64_t testpage = (uint64_t)pmm_alloc(1);
-    vmm_map_page(get_kernel_pml4(), testpage, testpage, PTE_KERNEL_RW);
+    uint64_t testpage = (uint64_t)(uintptr_t)pmm_alloc(1);
+    if (!testpage) hcf();
+    if (vmm_map_page(get_kernel_pml4(), testpage, testpage, PTE_KERNEL_RW) != 0) hcf();
     struct page_table* test_obj = (struct page_table*)testpage;
     test_obj->data[0] = 123456;
     klog_loginfo("Value, %d\n\r", test_obj->data[0]);
@@ -382,7 +384,8 @@ void kmain(void) {
     }
 
     klog_loginfo("Testing Heap...\n\r");
-    uint64_t hpage = (uint64_t)malloc(sizeof(struct page_table));
+    uint64_t hpage = (uint64_t)(uintptr_t)malloc(sizeof(struct page_table));
+    if (!hpage) hcf();
     struct page_table* htest_obj = (struct page_table*)hpage;
     htest_obj->data[0] = 52430009;
     klog_loginfo("Value, %d\n\r", htest_obj->data[0]);
@@ -398,7 +401,9 @@ void kmain(void) {
     klog_loginfo("Global Descriptor Table successfully started!\n\r");
 
     klog_loginfo("End of init GDT (create new stack) starting...\n\r");
-    kernel_stack = (void*)(((uint64_t)pmm_alloc(kernel_stack_size)) + hhdm_request.response->offset);
+    void *stack_phys = pmm_alloc(kernel_stack_size);
+    if (!stack_phys) hcf();
+    kernel_stack = (void*)((uint64_t)(uintptr_t)stack_phys + hhdm_request.response->offset + (uint64_t)kernel_stack_size * PAGE_SIZE);
     gdt_set_rsp0((uint64_t)kernel_stack);
     klog_loginfo("End of init GDT (create new stack) successfully ended!\n\r");
 
@@ -490,7 +495,7 @@ void kmain(void) {
 
     klog_loginfo("Register drivers...\n\r");
     register_driver(&g_ahci_driver);
-    //register_driver(&g_nvme_driver);
+    register_driver(&g_nvme_driver);
     rtl8168_driver_register();
     klog_loginfo("Drivers successfully registered!\n\r");
 
