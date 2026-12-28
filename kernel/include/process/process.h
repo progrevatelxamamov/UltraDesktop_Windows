@@ -45,6 +45,8 @@
 /* Внутренний флаг региона: страницы принадлежат объекту (memfd), unmap их
    не освобождает; aux держит ссылку на объект. */
 #define REGION_SHARED_PAGES    0x40000000u
+/* Регион - присоединённый SysV SHM-сегмент (sys_shm.c): shmdt ищет по биту. */
+#define REGION_SYSV_SHM        0x20000000u
 /* Внутренний бит в flags открытого файла: FD_CLOEXEC (O_CLOEXEC из open). */
 #define OFD_CLOEXEC            0x80000000u
 

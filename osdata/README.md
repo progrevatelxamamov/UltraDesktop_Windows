@@ -44,6 +44,12 @@ usr/share/X11/xkb/    данные xkb (symbols/keycodes/rules/...), compiled/ -
 lib64/ld-linux...     динамический загрузчик для всех этих бинарей
 bin/sh                mini-sh только для popen (см. userprogs/sh.c)
 bin/udx11             мост: Xvfb + программа -> окно /dev/window
+
+usr/share/fonts/X11/misc/*.pcf   core bitmap-шрифты (miscr, 22 шт) + fonts.dir/alias
+usr/share/fonts/truetype/dejavu/ DejaVu TTF (6 шт) - основа для Xft/fontconfig
+usr/etc/fonts/        fonts.conf + conf.d для libfontconfig (собран с prefix=/usr)
+usr/lib/libfontconfig.so.1, libexpat.so.1, libXft.so.2, libXrender.so.1
+var/cache/fontconfig/ предсгенерированный кэш fontconfig (гостевые пути)
 ```
 
 Запуск: `udx11 <программа> [аргументы]` (из kterm/udsh). Мост поднимает свой
@@ -52,9 +58,16 @@ Xvfb, показывает его экран в окне UltraDesktop (кадр 
 `UDX11_SCALE=1..4`, `UDX11_HEADLESS=1` (без окна, для тестов на Linux).
 
 Как обновлять набор: `tools/stage_x11.sh` (префикс сборки и хостовые либы
-описаны в шапке скрипта). Мост и sh пересобираются `make -C userprogs`
+описаны в шапке скрипта), шрифты и fontconfig - `tools/stage_fonts.sh`.
+Мост и sh пересобираются `make -C userprogs`
 (udx11 нужен X11 dev: `X11_PREFIX=...`, см. userprogs/Makefile).
 
-Известные дыры первого прохода: шрифты только встроенные сервера (core
-"fixed"); нет SysV SHM (клиенты откатываются с MIT-SHM сами) и SCM_RIGHTS;
-нет fontconfig-кэша/медиа для тяжёлых приложений.
+Закрыто вторым проходом: core-шрифты PCF (не только встроенный "fixed"),
+DejaVu TTF + fontconfig с предсгенерированным кэшем, libXft/libXrender
+(для Xft-приложений), SysV SHM в ядре (shmget/shmat/shmctl/shmdt поверх
+memfd; MIT-SHM теперь работает по-настоящему; msg/sem пока ENOSYS) и
+SCM_RIGHTS для AF_UNIX (sendmsg/recvmsg с дескрипторами, datagram и stream).
+
+Известные ограничения: шрифтов нет кроме miscr+DejaVu (CJK-шрифтов в образе
+нет); SysV msg/sem - ENOSYS; io_uring SENDMSG/RECVMSG не прокидывают
+SCM_RIGHTS (только обычный sendmsg/recvmsg).

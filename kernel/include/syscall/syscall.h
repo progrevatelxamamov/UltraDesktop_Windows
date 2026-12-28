@@ -35,10 +35,14 @@ struct syscall_regs {
 #define SYS_mremap          25
 #define SYS_mincore         27
 #define SYS_madvise         28
+#define SYS_shmget          29
+#define SYS_shmat           30
+#define SYS_shmctl          31
 #define SYS_getitimer       36
 #define SYS_alarm           37
 #define SYS_setitimer       38
 #define SYS_sendfile        40
+#define SYS_shmdt           67
 #define SYS_flock           73
 #define SYS_fsync           74
 #define SYS_fdatasync       75
@@ -255,6 +259,9 @@ int sys_make_absolute(struct process *p, const char *path, char *out,
 int linux_copy_stat(struct process *p, uint64_t buf_addr,
                     const struct vfs_stat *st);
 
+/* Место для региона mmap: hint или свободный кусок вниз от mmap_next. */
+int64_t map_place(struct process *p, uint64_t addr, uint64_t need,
+                  uint64_t flags, uint64_t *va_out);
 /* mmap бэкендов (sys_linux.c), вызывается из sys_mmap в syscall.c. */
 int64_t sys_mmap_memfd(struct process *p, struct open_file_desc *ofd,
                        uint64_t addr, uint64_t len, uint64_t prot,
@@ -317,6 +324,11 @@ int64_t sys_clone3(struct process *p, thread_t *cur,
                    uint64_t size);
 int64_t sys_memfd_create(struct process *p, uint64_t name_addr,
                          uint64_t flags);
+/* SysV SHM (sys_shm.c): сегменты поверх memfd_obj. */
+int64_t sys_shmget(struct process *p, uint64_t key, uint64_t size, uint64_t flg);
+int64_t sys_shmat(struct process *p, uint64_t id, uint64_t addr, uint64_t flg);
+int64_t sys_shmctl(struct process *p, uint64_t id, uint64_t cmd, uint64_t buf);
+int64_t sys_shmdt(struct process *p, uint64_t addr);
 int64_t sys_pipe2(struct process *p, uint64_t pipefd_addr, uint64_t flags);
 int64_t sys_getrandom(struct process *p, uint64_t buf, uint64_t len,
                       uint64_t flags);
@@ -483,8 +495,18 @@ extern void extra_ofd_release_impl(int kind, void *obj);
 int64_t unix_sendto_buf(struct process *p, struct open_file_desc *ofd,
                         const void *kbuf, uint64_t len, uint64_t addr,
                         uint64_t addrlen);
+/* SCM_RIGHTS варианты: send забирает владение массивом OFD (ссылки уже
+ * взяты вызывающим), recv возвращает принятые OFD (владение - у вызывающего). */
+int64_t unix_sendto_buf_scm(struct process *p, struct open_file_desc *ofd,
+                            const void *kbuf, uint64_t len, uint64_t addr,
+                            uint64_t addrlen, struct open_file_desc **fds,
+                            int nfds);
 int64_t unix_recv_buf(struct process *p, struct open_file_desc *ofd, void *kbuf,
                       uint64_t len, uint64_t flags, char from_out[108]);
+int64_t unix_recv_buf_scm(struct process *p, struct open_file_desc *ofd,
+                          void *kbuf, uint64_t len, uint64_t flags,
+                          char from_out[108],
+                          struct open_file_desc ***out_fds, int *out_nfds);
 int64_t sys_unix_shutdown(struct process *p, uint64_t fd, uint64_t how);
 int64_t sys_unix_getsockname(struct process *p, uint64_t fd, uint64_t addr_addr,
                              uint64_t len_addr, bool peer);

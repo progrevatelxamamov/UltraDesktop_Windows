@@ -907,6 +907,18 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_mmap:
         ret = p ? sys_mmap(p, a1, a2, a3, a4, (int64_t)a5, a6) : -ENOMEM;
         break;
+    case SYS_shmget:
+        ret = p ? sys_shmget(p, a1, a2, a3) : -ENOMEM;
+        break;
+    case SYS_shmat:
+        ret = p ? sys_shmat(p, a1, a2, a3) : -ENOMEM;
+        break;
+    case SYS_shmctl:
+        ret = p ? sys_shmctl(p, a1, a2, a3) : -ENOMEM;
+        break;
+    case SYS_shmdt:
+        ret = p ? sys_shmdt(p, a1) : -ENOMEM;
+        break;
     case SYS_mprotect:
         ret = p ? process_mprotect(p, a1, a2, (uint32_t)a3) : -ENOMEM;
         break;

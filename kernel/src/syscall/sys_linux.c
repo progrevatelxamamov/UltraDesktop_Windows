@@ -624,6 +624,102 @@ int64_t sys_socketpair(struct process *p, uint64_t domain, uint64_t type,
 }
 
 
+/* SCM_RIGHTS: разобрать цепочку cmsghdr из control-буфера пользователя.
+ * Возвращает массив OFD со взятыми ссылками (владение - у вызывающего) или
+ * отрицательный errno. Не-SCM_RIGHTS cmsg пропускаются. */
+#define SCM_MAX_FD_L 253
+#define CMSG_ALIGN_L(n) (((n) + 7) & ~(uint64_t)7)
+
+static int64_t scm_parse_rights(struct process *p, uint64_t control,
+                                uint64_t controllen,
+                                struct open_file_desc ***out_fds, int *out_n)
+{
+    uint64_t clen, off;
+    uint8_t *cbuf;
+    struct open_file_desc **arr = NULL;
+    int n = 0, cap = 0;
+
+    *out_fds = NULL;
+    *out_n = 0;
+    if (!control || controllen < 16)
+        return 0;
+    clen = controllen > (64ull << 10) ? (64ull << 10) : controllen;
+    cbuf = (uint8_t *)malloc(clen ? clen : 1);
+    if (!cbuf)
+        return -ENOMEM;
+    if (sys_copy_from_user(p, cbuf, (const void *)(uintptr_t)control, clen) != 0) {
+        free(cbuf);
+        return -EFAULT;
+    }
+    for (off = 0; off + 16 <= clen; ) {
+        uint64_t cmsg_len;
+        int level, type;
+        memcpy(&cmsg_len, cbuf + off, 8);
+        memcpy(&level, cbuf + off + 8, 4);
+        memcpy(&type, cbuf + off + 12, 4);
+        if (cmsg_len < 16 || off + cmsg_len > clen)
+            break; /* битый хвост - дальше не парсим */
+        if (level == 1 /* SOL_SOCKET */ && type == 1 /* SCM_RIGHTS */) {
+            uint64_t nf = (cmsg_len - 16) / 4;
+            uint64_t k;
+            if (nf > SCM_MAX_FD_L || (uint64_t)n + nf > SCM_MAX_FD_L) {
+                int i;
+                for (i = 0; i < n; i++)
+                    process_ofd_release(arr[i]);
+                free(arr);
+                free(cbuf);
+                return -EINVAL;
+            }
+            for (k = 0; k < nf; k++) {
+                int32_t fdnum;
+                struct open_file_desc *fofd;
+                memcpy(&fdnum, cbuf + off + 16 + k * 4, 4);
+                fofd = process_fd_get(p, (int)fdnum);
+                if (!fofd) {
+                    int i;
+                    for (i = 0; i < n; i++)
+                        process_ofd_release(arr[i]);
+                    free(arr);
+                    free(cbuf);
+                    return -EBADF;
+                }
+                if (n == cap) {
+                    int ncap = cap ? cap * 2 : 16;
+                    struct open_file_desc **na =
+                        (struct open_file_desc **)realloc(arr, (size_t)ncap * sizeof(void *));
+                    if (!na) {
+                        int i;
+                        for (i = 0; i < n; i++)
+                            process_ofd_release(arr[i]);
+                        free(arr);
+                        free(cbuf);
+                        return -ENOMEM;
+                    }
+                    arr = na;
+                    cap = ncap;
+                }
+                fofd->refcount++;
+                arr[n++] = fofd;
+            }
+        }
+        off += CMSG_ALIGN_L(cmsg_len);
+    }
+    free(cbuf);
+    *out_fds = arr;
+    *out_n = n;
+    return 0;
+}
+
+static void scm_drop_all(struct open_file_desc **arr, int n)
+{
+    int i;
+    if (!arr)
+        return;
+    for (i = 0; i < n; i++)
+        process_ofd_release(arr[i]);
+    free(arr);
+}
+
 static int64_t unix_sendmsg_impl(struct process *p, struct open_file_desc *ofd,
                                  uint64_t msg, uint64_t flags)
 {
@@ -632,36 +728,51 @@ static int64_t unix_sendmsg_impl(struct process *p, struct open_file_desc *ofd,
     uint8_t *buf;
     uint64_t off = 0;
     int64_t r;
+    struct open_file_desc **rfds = NULL;
+    int nrfds = 0;
     (void)flags;
     if (sys_copy_from_user(p, &mh, (const void *)(uintptr_t)msg, sizeof(mh)) != 0)
         return -EFAULT;
     if (mh.msg_iovlen > 1024)
         return -EINVAL;
+    r = scm_parse_rights(p, mh.msg_control, mh.msg_controllen, &rfds, &nrfds);
+    if (r < 0)
+        return r;
     for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
         struct linux_iovec iov;
-        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0)
+        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0) {
+            scm_drop_all(rfds, nrfds);
             return -EFAULT;
+        }
         total += iov.iov_len;
     }
-    if (total > (64ull << 20))
+    if (total > (64ull << 20)) {
+        scm_drop_all(rfds, nrfds);
         return -EINVAL;
+    }
     buf = (uint8_t *)malloc(total ? total : 1);
-    if (!buf)
+    if (!buf) {
+        scm_drop_all(rfds, nrfds);
         return -ENOMEM;
+    }
     for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
         struct linux_iovec iov;
         if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0) {
             free(buf);
+            scm_drop_all(rfds, nrfds);
             return -EFAULT;
         }
         if (iov.iov_len &&
             sys_copy_from_user(p, buf + off, (const void *)(uintptr_t)iov.iov_base, iov.iov_len) != 0) {
             free(buf);
+            scm_drop_all(rfds, nrfds);
             return -EFAULT;
         }
         off += iov.iov_len;
     }
-    r = unix_sendto_buf(p, ofd, buf, total, mh.msg_name, mh.msg_namelen);
+    /* unix_sendto_buf_scm забирает владение rfds в обоих исходах. */
+    r = unix_sendto_buf_scm(p, ofd, buf, total, mh.msg_name, mh.msg_namelen,
+                            rfds, nrfds);
     free(buf);
     return r;
 }
@@ -675,6 +786,11 @@ static int64_t unix_recvmsg_impl(struct process *p, struct open_file_desc *ofd,
     int64_t n;
     uint64_t done = 0;
     char from[108];
+    struct open_file_desc **rfds = NULL;
+    int nrfds = 0;
+    int had_fds = 0;
+    uint32_t out_flags = 0;
+    uint64_t out_controllen = 0;
     from[0] = 0;
     if (sys_copy_from_user(p, &mh, (const void *)(uintptr_t)msg, sizeof(mh)) != 0)
         return -EFAULT;
@@ -691,9 +807,10 @@ static int64_t unix_recvmsg_impl(struct process *p, struct open_file_desc *ofd,
     buf = (uint8_t *)malloc(total ? total : 1);
     if (!buf)
         return -ENOMEM;
-    n = unix_recv_buf(p, ofd, buf, total, flags, from);
+    n = unix_recv_buf_scm(p, ofd, buf, total, flags, from, &rfds, &nrfds);
     if (n < 0) {
         free(buf);
+        scm_drop_all(rfds, nrfds);
         return n;
     }
     for (uint64_t i = 0; i < mh.msg_iovlen && done < (uint64_t)n; i++) {
@@ -701,23 +818,81 @@ static int64_t unix_recvmsg_impl(struct process *p, struct open_file_desc *ofd,
         uint64_t chunk;
         if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0) {
             free(buf);
+            scm_drop_all(rfds, nrfds);
             return -EFAULT;
         }
         chunk = iov.iov_len < (uint64_t)n - done ? iov.iov_len : (uint64_t)n - done;
         if (chunk &&
             sys_copy_to_user(p, (void *)(uintptr_t)iov.iov_base, buf + done, chunk) != 0) {
             free(buf);
+            scm_drop_all(rfds, nrfds);
             return -EFAULT;
         }
         done += chunk;
     }
     free(buf);
-    /* msg_flags/msg_namelen: имя отправителя в recvmsg не заполняем (v1). */
+
+    /* SCM_RIGHTS: установить принятые OFD, собрать cmsg в control-буфер.
+     * Буфер мал / EMFILE - лишние дескрипторы закрываем, MSG_CTRUNC в flags. */
+    if (nrfds > 0) {
+        int orig_n = nrfds;
+        had_fds = 1;
+        int fit = 0;
+        int installed = 0;
+        int32_t fdnums[SCM_MAX_FD_L];
+        if (mh.msg_control && mh.msg_controllen >= 16) {
+            uint64_t by_space = (mh.msg_controllen - 16) / 4;
+            fit = by_space < (uint64_t)orig_n ? (int)by_space : orig_n;
+        }
+        while (installed < fit) {
+            int nfd = process_fd_install(p, rfds[installed]);
+            if (nfd < 0)
+                break;
+            fdnums[installed] = nfd;
+            installed++;
+        }
+        for (int i = installed; i < orig_n; i++)
+            process_ofd_release(rfds[i]);
+        free(rfds);
+        rfds = NULL;
+        nrfds = 0;
+        if (installed > 0) {
+            uint8_t tmp[16 + SCM_MAX_FD_L * 4];
+            uint64_t clen = 16 + (uint64_t)installed * 4;
+            int lvl = 1, typ = 1;
+            memset(tmp, 0, sizeof(tmp));
+            memcpy(tmp + 0, &clen, 8);
+            memcpy(tmp + 8, &lvl, 4);
+            memcpy(tmp + 12, &typ, 4);
+            memcpy(tmp + 16, fdnums, (size_t)installed * 4);
+            if (sys_copy_to_user(p, (void *)(uintptr_t)mh.msg_control, tmp, clen) != 0)
+                return -EFAULT;
+        }
+        if (installed < orig_n) {
+            out_flags |= 0x8; /* MSG_CTRUNC */
+            out_controllen = mh.msg_controllen;
+        } else {
+            out_controllen = CMSG_ALIGN_L(16 + (uint64_t)installed * 4);
+        }
+        {
+            uint64_t coff = offsetof(struct linux_msghdr, msg_controllen);
+            sys_copy_to_user(p, (void *)(uintptr_t)(msg + coff), &out_controllen, 8);
+        }
+    }
+    /* msg_flags/msg_namelen: имя отправителя не заполняем (v1), namelen=0.
+     * Без SCM controllen тоже обнуляем (Linux так делает). */
     {
         uint64_t foff = offsetof(struct linux_msghdr, msg_flags);
+        uint64_t noff = offsetof(struct linux_msghdr, msg_namelen);
+        uint32_t fl = out_flags;
         uint32_t zero32 = 0;
-        sys_copy_to_user(p, (void *)(uintptr_t)(msg + foff), &zero32, 4);
-        sys_copy_to_user(p, (void *)(uintptr_t)(msg + foff + 4), &zero32, 4);
+        sys_copy_to_user(p, (void *)(uintptr_t)(msg + foff), &fl, 4);
+        sys_copy_to_user(p, (void *)(uintptr_t)(msg + noff), &zero32, 4);
+        if (!had_fds) {
+            uint64_t coff = offsetof(struct linux_msghdr, msg_controllen);
+            uint64_t zero64 = 0;
+            sys_copy_to_user(p, (void *)(uintptr_t)(msg + coff), &zero64, 8);
+        }
     }
     (void)from;
     return n;

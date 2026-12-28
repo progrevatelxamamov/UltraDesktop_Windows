@@ -510,11 +510,15 @@ static void mm_free_contents(struct process *p)
     mm_free_tables(p);
 }
 
+extern void shm_on_region_free(struct process *p, struct vm_region *r);
+
 static void regions_free_all(struct process *p)
 {
     struct vm_region *r = p->regions;
     while (r) {
         struct vm_region *n = r->next;
+        /* SysV SHM: процесс умирает с attach - снять его с сегмента. */
+        shm_on_region_free(p, r);
         region_aux_unref(r);
         free(r);
         r = n;

@@ -16,7 +16,7 @@ LDLIBS  ?= -lrt
 
 OUTDIR  := ../osdata/bin
 
-PROGS := hello udsh sh cat ls date env shmtest socktest sigtest unixtest
+PROGS := hello udsh sh cat ls date env shmtest socktest sigtest unixtest sysvshmtest scmtest
 
 # udx11 - мост X11 -> /dev/window: нужен комплект X11 (заголовки и либы
 # x11/xdamage/xtst/xfixes/xext). Подключается только если pkg-config их видит:
@@ -56,3 +56,5 @@ smoke: all
 	$(OUTDIR)/socktest
 	$(OUTDIR)/sigtest
 	$(OUTDIR)/unixtest
+	$(OUTDIR)/sysvshmtest
+	$(OUTDIR)/scmtest

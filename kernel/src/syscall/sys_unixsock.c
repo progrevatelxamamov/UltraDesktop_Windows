@@ -35,7 +35,19 @@ struct unix_dgram {
     uint8_t *data;
     uint32_t len;
     char from[UNX_MAX_ADDR]; /* ключ отправителя, пусто = без адреса */
+    struct open_file_desc **fds; /* SCM_RIGHTS вместе с датаграммой (или NULL) */
+    int nfds;
     struct unix_dgram *next;
+};
+
+/* SCM_RIGHTS на потоке: дескрипторы привязаны к смещению в потоке байт
+ * (rx_written на момент отправки). Доставляются recvmsg, который дочитал
+ * до этого смещения (или пустым recvmsg в точке смещения). */
+struct scm_rec {
+    uint64_t off;
+    struct open_file_desc **fds;
+    int nfds;
+    struct scm_rec *next;
 };
 
 struct unix_sock {
@@ -51,7 +63,10 @@ struct unix_sock {
     struct unix_sock *accept_q[UNX_ACCEPT_Q];
     int accept_head, accept_count;
     struct unix_dgram *dg_head, *dg_tail;
+    struct scm_rec *scm_head, *scm_tail; /* потоковые SCM_RIGHTS по порядку */
     struct unix_sock *next_reg;
+    uint64_t rx_written;     /* байт всего принято в rx (для SCM-смещений) */
+    uint64_t rx_read_total;  /* байт всего прочитано из rx */
 };
 
 static struct unix_sock *g_registry;
@@ -71,6 +86,18 @@ static void sock_ref(struct unix_sock *s)
 {
     if (s)
         s->refs++;
+}
+
+/* Отбросить удерживаемые ссылки на OFD (SCM_RIGHTS не доставлены). */
+static void scm_drop_fds(struct open_file_desc **fds, int nfds)
+{
+    int i;
+    if (!fds)
+        return;
+    for (i = 0; i < nfds; i++)
+        if (fds[i])
+            process_ofd_release(fds[i]);
+    free(fds);
 }
 
 static void sock_free(struct unix_sock *s);
@@ -113,8 +140,15 @@ static void sock_free(struct unix_sock *s)
     while (s->dg_head) {
         struct unix_dgram *d = s->dg_head;
         s->dg_head = d->next;
+        scm_drop_fds(d->fds, d->nfds);
         free(d->data);
         free(d);
+    }
+    while (s->scm_head) {
+        struct scm_rec *r = s->scm_head;
+        s->scm_head = r->next;
+        scm_drop_fds(r->fds, r->nfds);
+        free(r);
     }
     free(s->rx);
     peer = s->peer;
@@ -576,6 +610,7 @@ int64_t unix_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count)
             s->dg_tail = NULL;
         n = d->len < count ? d->len : (uint32_t)count;
         memcpy(buf, d->data, n);
+        scm_drop_fds(d->fds, d->nfds); /* plain read(): права не доставляются */
         free(d->data);
         free(d);
         return n;
@@ -589,6 +624,7 @@ int64_t unix_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count)
             s->rx_head += n;
             if (s->rx_head == s->rx_tail)
                 s->rx_head = s->rx_tail = 0;
+            s->rx_read_total += n;
             return n;
         }
         if (s->peer_closed || s->shutdown_wr)
@@ -605,27 +641,38 @@ int64_t unix_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count)
     }
 }
 
-static int push_to_peer(struct process *p, struct unix_sock *s,
-                        struct open_file_desc *ofd, const uint8_t *data,
-                        uint32_t len, bool block)
+/* Забирает владение fds/nfds (ссылки на OFD): при успехе они уезжают пиру,
+ * при любой ошибке - отбрасываются здесь. */
+static int push_to_peer_ex(struct process *p, struct unix_sock *s,
+                           struct open_file_desc *ofd, const uint8_t *data,
+                           uint32_t len, bool block,
+                           struct open_file_desc **fds, int nfds)
 {
     struct unix_sock *peer = s->peer;
+    int r;
+
     if (!peer || peer->shutdown_rd || peer->peer_closed || s->shutdown_wr) {
         sigpipe_self(p);
+        scm_drop_fds(fds, nfds);
         return -EPIPE;
     }
     if (s->type == SOCK_DGRAM_L) {
         struct unix_dgram *d =
             (struct unix_dgram *)calloc(1, sizeof(*d));
-        if (!d)
+        if (!d) {
+            scm_drop_fds(fds, nfds);
             return -ENOMEM;
+        }
         d->data = (uint8_t *)malloc(len ? len : 1);
         if (!d->data) {
             free(d);
+            scm_drop_fds(fds, nfds);
             return -ENOMEM;
         }
         memcpy(d->data, data, len);
         d->len = len;
+        d->fds = fds;
+        d->nfds = nfds;
         strncpy(d->from, s->addrkey, sizeof(d->from) - 1);
         if (peer->dg_tail)
             peer->dg_tail->next = d;
@@ -638,22 +685,56 @@ static int push_to_peer(struct process *p, struct unix_sock *s,
     for (;;) {
         uint32_t used = rx_avail(peer);
         if (used + len <= UNX_RX_MAX) {
-            int r = rx_push(peer, data, len);
-            return r < 0 ? r : (int)len;
-        }
-        if (!block || ofd_nonblock(ofd))
-            return -EAGAIN;
-        {
-            int r = unix_sleep();
-            if (r < 0)
+            uint64_t off0 = peer->rx_written;
+            r = rx_push(peer, data, len);
+            if (r < 0) {
+                scm_drop_fds(fds, nfds);
                 return r;
+            }
+            peer->rx_written += len;
+            if (nfds > 0) {
+                struct scm_rec *rec =
+                    (struct scm_rec *)calloc(1, sizeof(*rec));
+                if (rec) {
+                    rec->off = off0;
+                    rec->fds = fds;
+                    rec->nfds = nfds;
+                    if (peer->scm_tail)
+                        peer->scm_tail->next = rec;
+                    else
+                        peer->scm_head = rec;
+                    peer->scm_tail = rec;
+                } else {
+                    scm_drop_fds(fds, nfds);
+                }
+            }
+            return (int)len;
+        }
+        if (!block || ofd_nonblock(ofd)) {
+            scm_drop_fds(fds, nfds);
+            return -EAGAIN;
+        }
+        {
+            int sr = unix_sleep();
+            if (sr < 0) {
+                scm_drop_fds(fds, nfds);
+                return sr;
+            }
         }
         peer = s->peer;
         if (!peer || peer->peer_closed) {
             sigpipe_self(p);
+            scm_drop_fds(fds, nfds);
             return -EPIPE;
         }
     }
+}
+
+static int push_to_peer(struct process *p, struct unix_sock *s,
+                        struct open_file_desc *ofd, const uint8_t *data,
+                        uint32_t len, bool block)
+{
+    return push_to_peer_ex(p, s, ofd, data, len, block, NULL, 0);
 }
 
 int64_t unix_write_ofd(struct open_file_desc *ofd, const void *buf,
@@ -857,51 +938,115 @@ int64_t sys_unix_getsockname(struct process *p, uint64_t fd, uint64_t addr_addr,
 }
 
 /* Внутренние буферные API для sendmsg/recvmsg (sys_linux.c). */
-int64_t unix_sendto_buf(struct process *p, struct open_file_desc *ofd,
-                        const void *kbuf, uint64_t len, uint64_t addr,
-                        uint64_t addrlen)
+
+/* Забирает владение fds (даже при ошибке - отбрасывает сам). */
+int64_t unix_sendto_buf_scm(struct process *p, struct open_file_desc *ofd,
+                            const void *kbuf, uint64_t len, uint64_t addr,
+                            uint64_t addrlen, struct open_file_desc **fds,
+                            int nfds)
 {
     struct unix_sock *s = ofd_unix(ofd);
     struct unix_sock *saved_peer = NULL;
     int r;
-    if (!s)
+    if (!s) {
+        scm_drop_fds(fds, nfds);
         return -EBADF;
+    }
     if (addr) {
         char key[UNX_MAX_ADDR];
         struct unix_sock *target;
         r = parse_unix_addr(p, addr, addrlen, key);
-        if (r < 0)
+        if (r < 0) {
+            scm_drop_fds(fds, nfds);
             return r;
+        }
         target = registry_find(key);
-        if (!target)
+        if (!target) {
+            scm_drop_fds(fds, nfds);
             return -ECONNREFUSED;
+        }
         saved_peer = s->peer;
         s->peer = target;
         sock_ref(target);
-        r = push_to_peer(p, s, ofd, (const uint8_t *)kbuf, (uint32_t)len, false);
+        r = push_to_peer_ex(p, s, ofd, (const uint8_t *)kbuf, (uint32_t)len,
+                            false, fds, nfds);
         if (s->peer == target) {
             s->peer = saved_peer;
             sock_unref(target);
         }
     } else {
-        if (!s->peer)
+        if (!s->peer) {
+            scm_drop_fds(fds, nfds);
             return -ENOTCONN;
-        r = push_to_peer(p, s, ofd, (const uint8_t *)kbuf, (uint32_t)len, false);
+        }
+        r = push_to_peer_ex(p, s, ofd, (const uint8_t *)kbuf, (uint32_t)len,
+                            false, fds, nfds);
     }
     return r < 0 ? r : (int64_t)len;
 }
 
-int64_t unix_recv_buf(struct process *p, struct open_file_desc *ofd, void *kbuf,
-                      uint64_t len, uint64_t flags, char from_out[108])
+int64_t unix_sendto_buf(struct process *p, struct open_file_desc *ofd,
+                        const void *kbuf, uint64_t len, uint64_t addr,
+                        uint64_t addrlen)
+{
+    return unix_sendto_buf_scm(p, ofd, kbuf, len, addr, addrlen, NULL, 0);
+}
+
+/* out_fds/out_nfds могут быть NULL: тогда принятые права отбрасываются
+ * (как обычный recv). При non-NULL владение OFD переходит вызывающему. */
+int64_t unix_recv_buf_scm(struct process *p, struct open_file_desc *ofd,
+                          void *kbuf, uint64_t len, uint64_t flags,
+                          char from_out[108],
+                          struct open_file_desc ***out_fds, int *out_nfds)
 {
     struct unix_sock *s = ofd_unix(ofd);
     (void)p;
     if (from_out)
         from_out[0] = 0;
+    if (out_fds)
+        *out_fds = NULL;
+    if (out_nfds)
+        *out_nfds = 0;
     if (!s)
         return -EBADF;
-    if (s->type != SOCK_DGRAM_L)
-        return unix_read_ofd(ofd, kbuf, len);
+    if (s->type != SOCK_DGRAM_L) {
+        uint64_t read_before = s->rx_read_total;
+        int64_t n;
+        /* Права без байт (sendmsg с пустым iov): отдаём не блокируясь. */
+        if (rx_avail(s) == 0 && s->scm_head &&
+            s->scm_head->off <= s->rx_read_total) {
+            struct scm_rec *rec = s->scm_head;
+            s->scm_head = rec->next;
+            if (!s->scm_head)
+                s->scm_tail = NULL;
+            if (out_fds) {
+                *out_fds = rec->fds;
+                if (out_nfds)
+                    *out_nfds = rec->nfds;
+            } else {
+                scm_drop_fds(rec->fds, rec->nfds);
+            }
+            free(rec);
+            return 0;
+        }
+        n = unix_read_ofd(ofd, kbuf, len);
+        if (n > 0 && s->scm_head &&
+            s->scm_head->off < read_before + (uint64_t)n) {
+            struct scm_rec *rec = s->scm_head;
+            s->scm_head = rec->next;
+            if (!s->scm_head)
+                s->scm_tail = NULL;
+            if (out_fds) {
+                *out_fds = rec->fds;
+                if (out_nfds)
+                    *out_nfds = rec->nfds;
+            } else {
+                scm_drop_fds(rec->fds, rec->nfds);
+            }
+            free(rec);
+        }
+        return n;
+    }
     if (!s->dg_head) {
         if ((flags & 0x40) || ofd_nonblock(ofd))
             return -EAGAIN;
@@ -925,8 +1070,21 @@ int64_t unix_recv_buf(struct process *p, struct open_file_desc *ofd, void *kbuf,
         memcpy(kbuf, d->data, n);
         if (from_out)
             strncpy(from_out, d->from, 107);
+        if (out_fds) {
+            *out_fds = d->fds;
+            if (out_nfds)
+                *out_nfds = d->nfds;
+        } else {
+            scm_drop_fds(d->fds, d->nfds);
+        }
         free(d->data);
         free(d);
         return n;
     }
+}
+
+int64_t unix_recv_buf(struct process *p, struct open_file_desc *ofd, void *kbuf,
+                      uint64_t len, uint64_t flags, char from_out[108])
+{
+    return unix_recv_buf_scm(p, ofd, kbuf, len, flags, from_out, NULL, NULL);
 }

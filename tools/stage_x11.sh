@@ -13,7 +13,14 @@
 #     libc.so.6, libm.so.6, libz.so.1, libcrypto.so.3 - те же, против которых
 #     собираются userprogs; свой libX11 мы пока не собираем.
 #
+# ВАЖНО при пересборке libXfont2: ручной config.h обязан содержать
+#   #define XFONT_BITMAP 1 / BUILD_FREETYPE 1 / XFONT_PCFFORMAT 1 / XFONT_BDFFORMAT 1
+# Иначе register.c соберётся без регистрации bitmap/FreeType рендереров:
+# сервер читает fonts.dir, но записей не добавляет (FontFileMatchRenderer
+# возвращает NULL) - core-шрифты молча не грузятся, остаются одни builtins.
+#
 # Мост udx11 и /bin/sh сюда не входят: их кладёт make -C userprogs в osdata/bin.
+# Шрифты и fontconfig стейджит tools/stage_fonts.sh.
 set -eu
 
 X11_PREFIX=${X11_PREFIX:-/tmp/x11/root/usr}

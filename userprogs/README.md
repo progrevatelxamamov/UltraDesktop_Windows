@@ -20,6 +20,8 @@
 | `socktest.c` | `socktest` | TCP loopback + `poll`: listen/accept vs connect/send/recv |
 | `sigtest.c` | `sigtest` | сигналы: `sigaction`/`signal`, `raise`, `sigprocmask`, pending |
 | `unixtest.c` | `unixtest` | AF_UNIX: `socketpair` + именованный datagram в `/tmp` |
+| `sysvshmtest.c` | `sysvshmtest` | SysV SHM: `shmget`/`shmat`/`shmctl(IPC_RMID)`, fork-ребёнок читает |
+| `scmtest.c` | `scmtest` | SCM_RIGHTS: `sendmsg`/`recvmsg` с fd (stream, offset-доставка, datagram) |
 
 ## Правила сборки (важно)
 
@@ -39,7 +41,7 @@
 ## Сборка
 
 ```sh
-make -C userprogs        # -> ../osdata/bin/{hello,udsh,cat,ls,date,env,shmtest,socktest}
+make -C userprogs        # -> ../osdata/bin/{hello,udsh,cat,ls,date,env,shmtest,socktest,sigtest,unixtest,sysvshmtest,scmtest}
 make -C userprogs smoke  # + хост-прогон каждой программы
 make -C userprogs clean
 ```
