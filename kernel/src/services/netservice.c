@@ -53,18 +53,6 @@ static netif_tracker_t *get_tracker(struct netif *nif) {
 void net_thread(void *arg) {
     (void)arg;
 
-    kprintf(0, "[net] Initializing lwIP stack...\n\r");
-
-    /* 1. Стек инициализируется СТРОГО один раз */
-    lwip_init();
-
-    /* 2. Регистрируем драйверы в drvm */
-    rtl8168_driver_register();
-    /* Здесь можно добавить вызовы других сетевых карт:
-     * e1000_driver_register();
-     * virtio_net_driver_register();
-     */
-
     kprintf(0, "[net] Network daemon started. Monitoring interfaces...\n\r");
 
     uint32_t tick_counter = 0;
