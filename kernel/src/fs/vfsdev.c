@@ -1,4 +1,5 @@
 #include <fs/vfsdev.h>
+#include <services/partservice.h>
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -8,7 +9,6 @@
 #include <services/netservice.h>
 #include <stb.h>
 
-#define VFSDEV_SECTOR_BUF 4096
 #define VFSDEV_REG_MAX (1024 * 1024)
 
 enum vfsdev_kind {
@@ -126,207 +126,40 @@ static void node_detach(struct vfsdev_node *node)
     node->next_sibling = NULL;
 }
 
-static uint16_t rd16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] | (p[1] << 8));
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
-}
-
 int vfsdev_partition_name(disk_t *disk, int partnum, char *buf, size_t size)
 {
-    size_t len = strlen(disk->name);
-    bool ends_digit = len > 0 && disk->name[len - 1] >= '0' &&
-                      disk->name[len - 1] <= '9';
-    if (partnum <= 0)
-        return snprintf(buf, size, "%s", disk->name);
-    if (ends_digit)
-        return snprintf(buf, size, "%sp%d", disk->name, partnum);
-    return snprintf(buf, size, "%s%d", disk->name, partnum);
-}
-
-static int disk_read_at(disk_t *disk, uint64_t byte_off, void *buf, size_t len)
-{
-    if (disk_read_bytes(disk, byte_off, len, buf) != 0)
-        return -EIO;
-    return 0;
+    return part_format_name(disk, partnum, buf, size);
 }
 
 int vfsdev_list_partitions(disk_t *disk, struct vfsdev_partition *out, int max)
 {
     if (!disk || !out || max <= 0)
         return 0;
-    uint32_t ss = disk->sector_size ? disk->sector_size : 512;
-    uint8_t hdr[VFSDEV_SECTOR_BUF];
-    if (disk_read_at(disk, 0, hdr, ss < sizeof(hdr) ? ss : sizeof(hdr)) != 0)
+    struct part_entry *tmp = calloc((size_t)max, sizeof(*tmp));
+    if (!tmp)
         return 0;
-    if (hdr[510] != 0x55 || hdr[511] != 0xAA)
-        return 0;
-    bool has_gpt = false;
-    for (int i = 0; i < 4; i++) {
-        if (hdr[446 + i * 16 + 4] == 0xEE)
-            has_gpt = true;
-    }
-    int count = 0;
-    if (has_gpt) {
-        uint8_t gh[512];
-        if (disk_read_at(disk, ss, gh, sizeof(gh)) == 0 &&
-            !memcmp(gh, "EFI PART", 8)) {
-            uint64_t entry_lba = rd64(gh + 72);
-            uint32_t num_entries = rd32(gh + 80);
-            uint32_t entry_size = rd32(gh + 84);
-            if (entry_size < 128)
-                entry_size = 128;
-            if (num_entries > 128)
-                num_entries = 128;
-            for (uint32_t i = 0; i < num_entries && count < max; i++) {
-                uint8_t ent[128];
-                uint64_t off = entry_lba * ss + (uint64_t)i * entry_size;
-                if (disk_read_at(disk, off, ent, sizeof(ent)) != 0)
-                    break;
-                bool empty = true;
-                for (int k = 0; k < 16; k++) {
-                    if (ent[k]) {
-                        empty = false;
-                        break;
-                    }
-                }
-                if (empty)
-                    continue;
-                uint64_t first = rd64(ent + 32);
-                uint64_t last = rd64(ent + 40);
-                if (last < first)
-                    continue;
-                struct vfsdev_partition *slot = &out[count++];
-                memset(slot, 0, sizeof(*slot));
-                slot->index = count;
-                slot->offset = first * ss;
-                slot->size = (last - first + 1) * ss;
-                slot->type = 0xEE;
-                vfsdev_partition_name(disk, slot->index, slot->name,
-                                      sizeof(slot->name));
-            }
-            return count;
-        }
-    }
-    for (int i = 0; i < 4 && count < max; i++) {
-        const uint8_t *e = hdr + 446 + i * 16;
-        uint8_t type = e[4];
-        if (!type)
-            continue;
-        uint32_t lba = rd32(e + 8);
-        uint32_t sectors = rd32(e + 12);
-        if (!sectors)
-            continue;
-        struct vfsdev_partition *slot = &out[count++];
-        memset(slot, 0, sizeof(*slot));
-        slot->index = i + 1;
-        slot->offset = (uint64_t)lba * ss;
-        slot->size = (uint64_t)sectors * ss;
-        slot->type = type;
-        vfsdev_partition_name(disk, slot->index, slot->name, sizeof(slot->name));
-    }
-    return count;
-}
-
-static bool all_digits(const char *s)
-{
-    if (!*s)
-        return false;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9')
-            return false;
-    }
-    return true;
-}
-
-static int parse_dev_name(const char *name, disk_t **disk_out, int *part_out)
-{
-    disk_t *whole = disk_get_by_name(name);
-    if (whole) {
-        *disk_out = whole;
-        *part_out = 0;
+    int count = part_list(disk, tmp, max);
+    if (count < 0) {
+        free(tmp);
         return 0;
     }
-    disk_t *best = NULL;
-    int best_part = 0;
-    size_t best_len = 0;
-    for (uint32_t i = 1; i <= disk_get_count(); i++) {
-        disk_t *d = disk_get_by_id(i);
-        if (!d)
-            continue;
-        size_t dl = strlen(d->name);
-        if (strncmp(name, d->name, dl) != 0)
-            continue;
-        const char *rest = name + dl;
-        int part = -1;
-        if (all_digits(rest))
-            part = atoi(rest);
-        else if (rest[0] == 'p' && all_digits(rest + 1))
-            part = atoi(rest + 1);
-        if (part > 0 && dl > best_len) {
-            best = d;
-            best_part = part;
-            best_len = dl;
-        }
+    int written = count < max ? count : max;
+    for (int i = 0; i < written; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].index = tmp[i].index;
+        out[i].offset = tmp[i].offset_bytes;
+        out[i].size = tmp[i].size_bytes;
+        out[i].type = tmp[i].mbr_type;
+        strncpy(out[i].name, tmp[i].name, sizeof(out[i].name) - 1);
     }
-    if (!best)
-        return -ENODEV;
-    struct vfsdev_partition parts[16];
-    int n = vfsdev_list_partitions(best, parts, 16);
-    for (int i = 0; i < n; i++) {
-        if (parts[i].index == best_part) {
-            *disk_out = best;
-            *part_out = best_part;
-            return 0;
-        }
-    }
-    return -ENODEV;
+    free(tmp);
+    return written;
 }
 
 int vfsdev_get_block(const char *path, disk_t **disk_out,
                      uint64_t *offset_out, uint64_t *size_out)
 {
-    const char *name = path;
-    if (!strncmp(name, "/dev/", 5))
-        name += 5;
-    else if (!strcmp(name, "/dev"))
-        return -EINVAL;
-    disk_t *disk = NULL;
-    int part = 0;
-    int err = parse_dev_name(name, &disk, &part);
-    if (err)
-        return err;
-    if (disk_out)
-        *disk_out = disk;
-    if (part == 0) {
-        if (offset_out)
-            *offset_out = 0;
-        if (size_out)
-            *size_out = disk->capacity_bytes;
-        return 0;
-    }
-    struct vfsdev_partition parts[16];
-    int n = vfsdev_list_partitions(disk, parts, 16);
-    for (int i = 0; i < n; i++) {
-        if (parts[i].index == part) {
-            if (offset_out)
-                *offset_out = parts[i].offset;
-            if (size_out)
-                *size_out = parts[i].size;
-            return 0;
-        }
-    }
-    return -ENODEV;
+    return part_get_block(path, disk_out, offset_out, size_out);
 }
 
 static vfs_dev_t node_rdev(struct vfsdev_node *node)

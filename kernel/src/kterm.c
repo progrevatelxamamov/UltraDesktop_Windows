@@ -9,6 +9,7 @@
 #include <scheduler/scheduler.h>
 #include <net/ping.h>
 #include <fs/vfs.h>
+#include <services/partservice.h>
 #include <string.h>
 
 extern uint64_t get_avalible_display_count(void);
@@ -199,6 +200,62 @@ static void mount_print_cb(const char *source, const char *target,
 }
 
 /* Диспетчер команд */
+static void cmd_parts(const char *arg)
+{
+    disk_t *only = NULL;
+    if (arg && *arg) {
+        only = disk_get_by_name(arg);
+        if (!only) {
+            all_displays_kprint("parts: unknown disk %s\n\r", arg);
+            return;
+        }
+    }
+    for (uint32_t i = 1; i <= disk_get_count(); i++) {
+        disk_t *disk = disk_get_by_id(i);
+        if (!disk)
+            continue;
+        if (only && disk != only)
+            continue;
+        struct part_table_info info;
+        int r = part_read_table(disk, &info);
+        if (r) {
+            all_displays_kprint("%s: %d\n\r", disk->name, r);
+            continue;
+        }
+        all_displays_kprint("%s: scheme=%s partitions=%d\n\r", disk->name,
+                          part_scheme_name(info.scheme), info.partition_count);
+        struct part_entry arr[16];
+        int n = part_list(disk, arr, 16);
+        for (int k = 0; k < n; k++) {
+            if (arr[k].is_logical)
+                all_displays_kprint("  %s (logical) [%llu..%llu] %llu sectors (%llu MiB) %s\n\r",
+                                  arr[k].name, (unsigned long long)arr[k].first_lba,
+                                  (unsigned long long)arr[k].last_lba,
+                                  (unsigned long long)arr[k].sectors,
+                                  (unsigned long long)(arr[k].size_bytes / 1048576),
+                                  part_mbr_type_name(arr[k].mbr_type));
+            else if (info.scheme == PART_SCHEME_GPT) {
+                char guid[40];
+                part_guid_format(arr[k].type_guid, guid, sizeof(guid));
+                all_displays_kprint("  %s [%llu..%llu] %llu sectors (%llu MiB) %s [%s]\n\r",
+                                  arr[k].name, (unsigned long long)arr[k].first_lba,
+                                  (unsigned long long)arr[k].last_lba,
+                                  (unsigned long long)arr[k].sectors,
+                                  (unsigned long long)(arr[k].size_bytes / 1048576),
+                                  guid, arr[k].label);
+            } else {
+                all_displays_kprint("  %s%s [%llu..%llu] %llu sectors (%llu MiB) %s\n\r",
+                                  arr[k].name, arr[k].bootable ? " *" : "",
+                                  (unsigned long long)arr[k].first_lba,
+                                  (unsigned long long)arr[k].last_lba,
+                                  (unsigned long long)arr[k].sectors,
+                                  (unsigned long long)(arr[k].size_bytes / 1048576),
+                                  part_mbr_type_name(arr[k].mbr_type));
+            }
+        }
+    }
+}
+
 static void execute_command(const char *cmd) {
     /* Пропуск начальных пробелов */
     while (*cmd == ' ') cmd++;
@@ -229,6 +286,7 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  mount        - List mounted filesystems\n\r");
         all_displays_kprint("  cd <path>    - Change directory\n\r");
         all_displays_kprint("  pwd          - Print working directory\n\r");
+        all_displays_kprint("  parts [disk] - List partitions (MBR/GPT)\n\r");
     } else if (str_starts_with(cmd, "ls")) {
         const char *arg = cmd + 2;
         while (*arg == ' ') arg++;
@@ -249,6 +307,10 @@ static void execute_command(const char *cmd) {
         int err = vfs_chdir(arg);
         if (err)
             all_displays_kprint("cd: %s (%d)\n\r", arg, err);
+    } else if (str_starts_with(cmd, "parts")) {
+        const char *arg = cmd + 5;
+        while (*arg == ' ') arg++;
+        cmd_parts(arg);
     } else if (str_starts_with(cmd, "pwd")) {
         char cwd[256];
         int err = vfs_getcwd(cwd, sizeof(cwd));
