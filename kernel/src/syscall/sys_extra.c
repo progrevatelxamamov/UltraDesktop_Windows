@@ -2443,8 +2443,10 @@ static void ptrace_resume(struct process *tgt, thread_t *t, bool syscall_mode,
     tgt->stopped = false;
     tgt->ptrace_stopped = false;
     tgt->stop_reported = false;
-    if (t)
+    if (t) {
         t->ptrace_syscall = syscall_mode;
+        t->ptrace_singlestep = false;
+    }
     if (signo >= 1 && signo <= 64)
         signal_send_to_process(tgt, (int)signo, -128 /* SI_KERNEL */, 0, 0,
                                (uint32_t)tgt->pid);
@@ -2509,13 +2511,24 @@ int64_t sys_ptrace(struct process *p, thread_t *cur, uint64_t request,
         ptrace_resume(tgt, t, false, data);
         return 0;
     }
-    case 7:  /* CONT */
-    case 9:  /* SINGLESTEP (эмулируем CONT: одна инструкция нам недоступна) */
+    case 7: /* CONT */
         tgt = ptrace_proc_of(pid, &t);
         if (!ptrace_is_tracer(tgt, p))
             return -EPERM;
         ptrace_resume(tgt, t, false, data);
         return 0;
+    case 9: { /* SINGLESTEP: TF в rflags -> #DB после одной инструкции */
+        tgt = ptrace_proc_of(pid, &t);
+        if (!ptrace_is_tracer(tgt, p))
+            return -EPERM;
+        if (!t)
+            return -ESRCH;
+        ptrace_resume(tgt, t, false, data);
+        t->ptrace_singlestep = true;
+        t->saved_regs[4] |= 0x100; /* saved_regs[4] = r11 = зеркало rflags */
+        t->regs_dirty = true;
+        return 0;
+    }
     case 24: { /* SYSCALL */
         tgt = ptrace_proc_of(pid, &t);
         if (!ptrace_is_tracer(tgt, p))
@@ -3439,7 +3452,7 @@ int64_t sys_futex_waitv(struct process *p, thread_t *cur, uint64_t waiters_addr,
         uint32_t flags;
         uint32_t resv;
     } *waiters;
-    uint64_t seq0, deadline = 0;
+    uint64_t deadline = 0;
     bool have_deadline = false;
     bool realtime;
     int r;
@@ -3492,22 +3505,54 @@ int64_t sys_futex_waitv(struct process *p, thread_t *cur, uint64_t waiters_addr,
             return -EAGAIN;
         }
     }
-    seq0 = futex_wake_seq;
-    for (;;) {
-        uint64_t now = sched_get_time_ns();
-        if (futex_wake_seq != seq0) {
+    {
+        uint64_t *addrs = (uint64_t *)malloc((size_t)nr_futexes * 8);
+        void *handle;
+        if (!addrs) {
             free(waiters);
-            return 0; /* кто-то разбудил futex: считаем себя проснувшимися */
+            return -ENOMEM;
         }
-        if (have_deadline && now >= deadline) {
+        for (uint64_t i = 0; i < nr_futexes; i++)
+            addrs[i] = waiters[i].uaddr;
+        handle = futex_wait_attach(p, cur, addrs, (int)nr_futexes);
+        free(addrs);
+        if (!handle) {
             free(waiters);
-            return -ETIMEDOUT;
+            return -EFAULT;
         }
-        if (signal_interruptible(cur)) {
-            free(waiters);
-            return -EINTR;
+        /* повторная сверка после регистрации (гонка с wake) */
+        for (uint64_t i = 0; i < nr_futexes; i++) {
+            uint32_t curval;
+            if (sys_copy_from_user(p, &curval, (const void *)(uintptr_t)waiters[i].uaddr, 4) != 0) {
+                futex_wait_detach(handle);
+                free(waiters);
+                return -EFAULT;
+            }
+            if (curval != (uint32_t)waiters[i].val) {
+                futex_wait_detach(handle);
+                free(waiters);
+                return -EAGAIN;
+            }
         }
-        sched_sleep_ms(5);
+        for (;;) {
+            uint64_t now = sched_get_time_ns();
+            if (futex_wait_woken(handle)) {
+                futex_wait_detach(handle);
+                free(waiters);
+                return 0;
+            }
+            if (have_deadline && now >= deadline) {
+                futex_wait_detach(handle);
+                free(waiters);
+                return -ETIMEDOUT;
+            }
+            if (signal_interruptible(cur)) {
+                futex_wait_detach(handle);
+                free(waiters);
+                return -EINTR;
+            }
+            sched_sleep_ms(5);
+        }
     }
 }
 

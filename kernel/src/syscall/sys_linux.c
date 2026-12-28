@@ -993,6 +993,12 @@ static short fd_poll_raw(struct process *p, int fd, short want, bool *bad)
     }
 }
 
+/* Публичная обёртка для io_uring POLL_ADD. */
+short fd_poll_raw_pub(struct process *p, int fd, short want, bool *bad)
+{
+    return fd_poll_raw(p, fd, want, bad);
+}
+
 /* Сон на квант ожидания: если в наборе есть сокеты, спим в lwIP poll,
    иначе планировщику (переключение на готовые потоки обеспечено тиком). */
 static void poll_sleep_slice(struct process *p, const int *fds,
@@ -1487,9 +1493,11 @@ int64_t sys_epoll_wait(struct process *p, uint64_t epfd, uint64_t events_addr,
 /* Futex                                                               */
 /* ------------------------------------------------------------------ */
 
+struct fw_node;
 struct futex_waiter {
     thread_t *t;
     struct futex_waiter *next;
+    struct fw_node *tag; /* futex_waitv: узел-владелец (NULL для FUTEX_WAIT) */
 };
 
 struct futex_obj {
@@ -1536,6 +1544,13 @@ static int futex_key_and_read(struct process *p, uint64_t uaddr,
    с переиспользованием адреса узла другим waiter-ом. */
 uint64_t futex_wake_seq; /* счётчик пробуждений futex (для futex_waitv) */
 
+struct fw_node {
+    struct futex_waiter w;
+    struct futex_obj *obj;
+    struct fw_node *next;
+    bool woken;
+};
+
 static int futex_do_wake(struct futex_obj *o, int max)
 {
     int woken = 0;
@@ -1543,10 +1558,95 @@ static int futex_do_wake(struct futex_obj *o, int max)
     while (o && o->head && woken < max) {
         struct futex_waiter *w = o->head;
         o->head = w->next;
+        if (w->tag)
+            w->tag->woken = true;
         sched_wake_thread(w->t);
         woken++;
     }
     return woken;
+}
+
+/* --- futex_waitv: регистрация настоящих waiter-узлов в futex-хэше --- */
+
+static void fw_unlink_node(struct fw_node *nd)
+{
+    struct futex_obj *o = nd->obj;
+    struct futex_waiter **pp;
+    if (o) {
+        pp = &o->head;
+        while (*pp) {
+            if (*pp == &nd->w) {
+                *pp = nd->w.next;
+                return;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    for (o = g_futexes; o; o = o->next) {
+        pp = &o->head;
+        while (*pp) {
+            if (*pp == &nd->w) {
+                *pp = nd->w.next;
+                return;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+}
+
+void *futex_wait_attach(struct process *p, thread_t *cur, const uint64_t *uaddrs,
+                        int n)
+{
+    struct fw_node *head = NULL;
+    for (int i = 0; i < n; i++) {
+        uint64_t phys = process_translate(p, uaddrs[i]);
+        struct futex_obj *o;
+        struct fw_node *nd;
+        if (!phys) {
+            futex_wait_detach(head);
+            return NULL;
+        }
+        o = futex_find(phys, true);
+        if (!o) {
+            futex_wait_detach(head);
+            return NULL;
+        }
+        nd = (struct fw_node *)calloc(1, sizeof(*nd));
+        if (!nd) {
+            futex_wait_detach(head);
+            return NULL;
+        }
+        nd->w.t = cur;
+        nd->w.tag = nd;
+        nd->obj = o;
+        nd->w.next = o->head;
+        o->head = &nd->w;
+        nd->next = head;
+        head = nd;
+    }
+    return head;
+}
+
+bool futex_wait_woken(void *handle)
+{
+    struct fw_node *nd = (struct fw_node *)handle;
+    for (; nd; nd = nd->next) {
+        if (nd->woken)
+            return true;
+    }
+    return false;
+}
+
+void futex_wait_detach(void *handle)
+{
+    struct fw_node *nd = (struct fw_node *)handle;
+    while (nd) {
+        struct fw_node *nx = nd->next;
+        if (!nd->woken)
+            fw_unlink_node(nd);
+        free(nd);
+        nd = nx;
+    }
 }
 
 void futex_wake_addr(struct process *p, uint64_t uaddr, int n)

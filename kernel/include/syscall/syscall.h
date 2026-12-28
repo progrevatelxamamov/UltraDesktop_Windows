@@ -352,7 +352,8 @@ int64_t sys_sigaltstack(struct process *p, uint64_t ss_addr, uint64_t oss_addr);
 int signal_pending_unblocked(thread_t *cur);
 int signal_interruptible(thread_t *cur);
 void signal_deliver_syscall_exit(struct process *p, thread_t *cur,
-                                 struct syscall_regs *regs, int64_t ret);
+                                 struct syscall_regs *regs, int64_t ret,
+                                 uint64_t nr);
 void signal_send_to_process(struct process *target, int signo, int si_code,
                             uint64_t si_value, uint32_t sender_uid,
                             uint32_t sender_pid);
@@ -441,6 +442,11 @@ int64_t sys_seccomp(struct process *p, uint64_t operation, uint64_t flags,
                     uint64_t args_addr);
 int64_t sys_mount_family(struct process *p, uint64_t nr, uint64_t a1,
                          uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+void *futex_wait_attach(struct process *p, thread_t *cur, const uint64_t *uaddrs,
+                        int n);
+bool futex_wait_woken(void *handle);
+void futex_wait_detach(void *handle);
+short fd_poll_raw_pub(struct process *p, int fd, short want, bool *bad);
 int64_t sys_futex_waitv(struct process *p, thread_t *cur, uint64_t waiters_addr,
                         uint64_t nr_futexes, uint64_t flags,
                         uint64_t timeout_addr, uint64_t clockid);

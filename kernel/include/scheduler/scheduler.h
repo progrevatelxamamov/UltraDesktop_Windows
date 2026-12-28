@@ -60,6 +60,10 @@ struct thread_struct {
     bool           ptrace_syscall; /* PTRACE_SYSCALL: стоп на входе/выходе сисколла */
     uint64_t       last_syscall_nr;
     uint32_t       ptrace_options; /* PTRACE_SETOPTIONS (bit0 = TRACESYSGOOD) */
+    bool           ptrace_singlestep; /* PTRACE_SINGLESTEP: выставлен TF, ждём #DB */
+    bool           restart_pending;   /* SA_RESTART: перезапуск сисколла после sigreturn */
+    uint64_t       restart_nr;
+    uint64_t       ns_tid;         /* tid в pid-namespace процесса (0 = как глобальный) */
 
     thread_t *ready_next;
     thread_t *ready_prev;

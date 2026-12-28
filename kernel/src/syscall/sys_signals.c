@@ -6,7 +6,9 @@
  * в прерванный user-контекст (interrupt_frame). Кадр - настоящий
  * rt_sigframe: [rsp]=restorer, siginfo (128Б), ucontext с greg-ами в
  * Linux-порядке. Маска блокировки - на потоке, pending - на процессе,
- * диспозиции - на процессе. SA_RESTART не поддерживается (всегда EINTR).
+ * диспозиции - на процессе. SA_RESTART поддержан для read/write семьи:
+ * номер прерванного сисколла запоминается в потоке и rt_sigreturn
+ * перематывает RIP на инструкцию syscall.
  */
 #include <syscall/syscall.h>
 #include <process/process.h>
@@ -372,8 +374,34 @@ static void apply_handler_mask(thread_t *cur, const struct sig_action *act,
 }
 
 /* Доставка на выходе из сисколла: переписывает syscall_regs. */
+/* Сисколлы, перезапускаемые при SA_RESTART (как в Linux man 7 signal):
+   read/write-семья и accept; poll/nanosleep/futex туда не входят. */
+static bool sig_restartable_nr(uint64_t nr)
+{
+    switch (nr) {
+    case 0:  /* read */
+    case 1:  /* write */
+    case 17: /* pread64 */
+    case 18: /* pwrite64 */
+    case 19: /* readv */
+    case 20: /* writev */
+    case 43: /* accept */
+    case 44: /* sendto */
+    case 45: /* recvfrom */
+    case 46: /* sendmsg */
+    case 47: /* recvmsg */
+    case 288: /* accept4 */
+    case 295: /* preadv */
+    case 296: /* pwritev */
+        return true;
+    default:
+        return false;
+    }
+}
+
 void signal_deliver_syscall_exit(struct process *p, thread_t *cur,
-                                 struct syscall_regs *regs, int64_t ret)
+                                 struct syscall_regs *regs, int64_t ret,
+                                 uint64_t nr)
 {
     struct sig_regs_snapshot snap;
     struct sig_action *act;
@@ -416,6 +444,14 @@ void signal_deliver_syscall_exit(struct process *p, thread_t *cur,
         act->mask = 0;
     }
     apply_handler_mask(cur, act, signo);
+    /* SA_RESTART: если сисколл вернул EINTR и обработчик это позволяет,
+       rt_sigreturn перезапустит его (RIP на 2 байта назад, на syscall). */
+    if (ret == -EINTR && act->handler != SIG_DFL_HANDLER &&
+        act->handler != SIG_IGN_HANDLER && (act->flags & SA_RESTART_L) &&
+        sig_restartable_nr(nr)) {
+        cur->restart_pending = true;
+        cur->restart_nr = nr;
+    }
     regs->rdi = (uint64_t)signo;
     regs->rsi = frame_addr + 8;
     regs->rdx = frame_addr + FRAME_OFF_UCONTEXT;
@@ -440,6 +476,17 @@ void signal_tick_hook(thread_t *cur, struct interrupt_frame *frame)
     p = cur->process;
     if (!p || p->exited || p->stopped)
         return;
+    if (cur->regs_dirty) {
+        /* SETREGS/SINGLESTEP от трассировщика: применить снимок к user-frame.
+           Порядок регистров syscall_regs и interrupt_frame совпадает. */
+        uint64_t *dst = &frame->r15;
+        memcpy(dst, cur->saved_regs, 15 * sizeof(uint64_t));
+        frame->rsp = cur->saved_regs[15];
+        frame->rip = cur->saved_regs[16];
+        if (cur->saved_regs[4])
+            frame->rflags = cur->saved_regs[4];
+        cur->regs_dirty = false;
+    }
     signo = sig_take_for_delivery(cur, true);
     if (signo <= 0)
         return;
@@ -816,6 +863,14 @@ int64_t sys_rt_sigreturn(struct process *p, thread_t *cur,
     regs->rbx = gregs[REG_RBX];
     cur->sig_blocked = *(uint64_t *)(uc + UC_SIGMASK_OFFS) &
                        ~(sig_bit(9) | sig_bit(19));
+    if (cur->restart_pending) {
+        /* SA_RESTART: перемотать на инструкцию syscall (0F 05, 2 байта),
+           rax = номер прерванного сисколла; аргументы уже восстановлены. */
+        cur->restart_pending = false;
+        regs->rax = cur->restart_nr;
+        regs->user_rip -= 2;
+        return (int64_t)cur->restart_nr;
+    }
     /* rax пользователю -(saved) - вернётся как результат сисколла. */
     return (int64_t)gregs[REG_RAX];
 }

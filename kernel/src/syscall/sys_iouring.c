@@ -27,6 +27,13 @@ int64_t map_place(struct process *p, uint64_t addr, uint64_t need,
 #define CQ_RING_CQES_OFF 64u
 #define IOURING_MAX_ENTRIES_L 32768u
 
+struct iouring_poll {
+    int32_t fd;
+    uint16_t events;
+    uint64_t user_data;
+    struct iouring_poll *next;
+};
+
 struct iouring_obj {
     uint32_t sq_entries;
     uint32_t cq_entries;
@@ -38,6 +45,7 @@ struct iouring_obj {
     uint32_t sqes_pages;
     int32_t eventfd_fd;
     struct process *owner;
+    struct iouring_poll *polls;
 };
 
 static uint64_t hhdm_base(void)
@@ -230,6 +238,11 @@ void iouring_obj_release(void *obj)
         pmm_free((void *)(uintptr_t)o->cq_ring_phys, o->cq_ring_pages);
     if (o->sqes_phys)
         pmm_free((void *)(uintptr_t)o->sqes_phys, o->sqes_pages);
+    while (o->polls) {
+        struct iouring_poll *pl = o->polls;
+        o->polls = pl->next;
+        free(pl);
+    }
     free(o);
 }
 
@@ -409,11 +422,13 @@ static int64_t iouring_openat(struct process *p, const uint8_t *sqe)
     return sys_open_abs(p, abspath, oflags, mode16);
 }
 
-static int64_t process_sqe(struct process *p, struct iouring_obj *o, const uint8_t *sqe)
+static int64_t process_sqe(struct process *p, struct iouring_obj *o, const uint8_t *sqe,
+                           bool *completed)
 {
     uint8_t op = sqe[0];
     int32_t fd = *(const int32_t *)(sqe + 4);
-    (void)o;
+    if (completed)
+        *completed = true;
     switch (op) {
     case 0: /* NOP */
         return 0;
@@ -486,15 +501,64 @@ static int64_t process_sqe(struct process *p, struct iouring_obj *o, const uint8
         uint32_t mflags = *(const uint32_t *)(sqe + 28);
         return sys_recvmsg(p, (uint64_t)(int64_t)fd, addr, mflags);
     }
-    case 6: { /* POLL_ADD: упрощённо считаем дескриптор готовым */
+    case 6: { /* POLL_ADD: ставим в очередь ожидания, CQE придёт по готовности */
         uint16_t events = *(const uint16_t *)(sqe + 28);
         struct open_file_desc *ofd = process_fd_get(p, fd);
+        struct iouring_poll *pl;
         if (!ofd)
             return -EBADF;
-        return events ? (int64_t)events : 0x0001;
+        if (!events)
+            return -EINVAL;
+        pl = (struct iouring_poll *)calloc(1, sizeof(*pl));
+        if (!pl)
+            return -ENOMEM;
+        pl->fd = fd;
+        pl->events = events;
+        pl->user_data = *(const uint64_t *)(sqe + 32);
+        pl->next = o->polls;
+        o->polls = pl;
+        if (completed)
+            *completed = false;
+        return 0;
+    }
+    case 7: { /* POLL_REMOVE: addr = user_data целевого запроса */
+        uint64_t target = *(const uint64_t *)(sqe + 16);
+        struct iouring_poll **pp = &o->polls;
+        while (*pp) {
+            if ((*pp)->user_data == target) {
+                struct iouring_poll *dead = *pp;
+                *pp = dead->next;
+                cq_push(o, dead->user_data, -125 /* ECANCELED */);
+                free(dead);
+                return 0;
+            }
+            pp = &(*pp)->next;
+        }
+        return -ENOENT;
     }
     default:
         return -EOPNOTSUPP;
+    }
+}
+
+static void iouring_check_polls(struct process *p, struct iouring_obj *o)
+{
+    struct iouring_poll **pp = &o->polls;
+    while (*pp) {
+        struct iouring_poll *pl = *pp;
+        bool bad = false;
+        short rev = fd_poll_raw_pub(p, pl->fd, pl->events, &bad);
+        if (bad) {
+            *pp = pl->next;
+            cq_push(o, pl->user_data, -EBADF);
+            free(pl);
+        } else if (rev & pl->events) {
+            *pp = pl->next;
+            cq_push(o, pl->user_data, rev);
+            free(pl);
+        } else {
+            pp = &pl->next;
+        }
     }
 }
 
@@ -528,8 +592,10 @@ int64_t sys_io_uring_enter(struct process *p, uint64_t fd, uint64_t to_submit,
             uint32_t idx = sq_array[head & (o->sq_entries - 1)];
             const uint8_t *sqe = kptr(o->sqes_phys) + (size_t)idx * 64;
             uint64_t user_data = *(const uint64_t *)(sqe + 32);
-            int64_t res = process_sqe(p, o, sqe);
-            cq_push(o, user_data, res);
+            bool completed = true;
+            int64_t res = process_sqe(p, o, sqe, &completed);
+            if (completed)
+                cq_push(o, user_data, res);
             head++;
             processed++;
         }
@@ -543,6 +609,7 @@ int64_t sys_io_uring_enter(struct process *p, uint64_t fd, uint64_t to_submit,
                 eventfd_write_ofd(efd, &one, 8);
             }
         }
+        iouring_check_polls(p, o);
         if (!getevents)
             break;
         if (cq_pending(o) >= min_complete)
@@ -589,7 +656,7 @@ int64_t sys_io_uring_register(struct process *p, uint64_t fd, uint64_t opcode,
         o->eventfd_fd = -1;
         return 0;
     case 8: { /* REGISTER_PROBE */
-        static const uint8_t supported[] = {0, 1, 2, 3, 6, 8, 9, 10, 18, 19, 21, 22, 23, 26, 27};
+        static const uint8_t supported[] = {0, 1, 2, 3, 6, 7, 8, 9, 10, 18, 19, 21, 22, 23, 26, 27};
         uint8_t probe[264];
         memset(probe, 0, sizeof(probe));
         probe[0] = 28; /* last_op */

@@ -1672,7 +1672,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     }
     process_apply_creds(NULL);
     if (p && regs && nr != SYS_exit && nr != SYS_exit_group)
-        signal_deliver_syscall_exit(p, cur, regs, ret);
+        signal_deliver_syscall_exit(p, cur, regs, ret, nr);
     if (p && regs && nr != SYS_exit && nr != SYS_exit_group)
         ptrace_syscall_stop_hook(p, cur, regs, false, ret);
     return ret;
