@@ -238,13 +238,15 @@ static void cmd_parts(const char *arg)
                                   part_mbr_type_name(arr[k].mbr_type));
             else if (info.scheme == PART_SCHEME_GPT) {
                 char guid[40];
+                char uguid[40];
                 part_guid_format(arr[k].type_guid, guid, sizeof(guid));
-                all_displays_kprint("  %s [%llu..%llu] %llu sectors (%llu MiB) %s [%s]\n\r",
+                part_guid_format(arr[k].unique_guid, uguid, sizeof(uguid));
+                all_displays_kprint("  %s [%llu..%llu] %llu sectors (%llu MiB) %s [%s] %s\n\r",
                                   arr[k].name, (unsigned long long)arr[k].first_lba,
                                   (unsigned long long)arr[k].last_lba,
                                   (unsigned long long)arr[k].sectors,
                                   (unsigned long long)(arr[k].size_bytes / 1048576),
-                                  guid, arr[k].label);
+                                  guid, arr[k].label, uguid);
             } else {
                 all_displays_kprint("  %s%s [%llu..%llu] %llu sectors (%llu MiB) %s\n\r",
                                   arr[k].name, arr[k].bootable ? " *" : "",
