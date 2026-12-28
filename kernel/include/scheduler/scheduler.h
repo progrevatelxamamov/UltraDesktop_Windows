@@ -47,6 +47,7 @@ struct thread_struct {
     struct process *process;
     uint64_t       fs_base;
     uint64_t       gs_base;
+    uint64_t       clear_tid_addr; /* CLONE_CHILD_CLEARTID / set_tid_address */
     bool           process_detached;
 
     thread_t *ready_next;
@@ -69,6 +70,10 @@ uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rs
 void sched_terminate_current(void);
 
 void sched_sleep_ms(uint64_t ms);
+void sched_block_current(void);
+bool sched_block_current_until(uint64_t deadline_ns);
+void sched_wake_thread(thread_t *t);
+void sched_terminate_process_threads(struct process *p);
 
 void sched_yield(void);
 

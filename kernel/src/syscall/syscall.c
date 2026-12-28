@@ -32,7 +32,7 @@ void syscall_init(void)
                  (void *)syscall_entry_asm);
 }
 
-static bool user_range_ok(struct process *p, uint64_t addr, uint64_t size)
+bool sys_user_range_ok(struct process *p, uint64_t addr, uint64_t size)
 {
     if (!p)
         return false;
@@ -52,25 +52,25 @@ static bool user_range_ok(struct process *p, uint64_t addr, uint64_t size)
     return process_translate(p, addr) != 0;
 }
 
-static int copy_from_user(struct process *p, void *dst, const void *src,
+int sys_copy_from_user(struct process *p, void *dst, const void *src,
                           size_t n)
 {
-    if (!user_range_ok(p, (uint64_t)(uintptr_t)src, n))
+    if (!sys_user_range_ok(p, (uint64_t)(uintptr_t)src, n))
         return -EFAULT;
     memcpy(dst, src, n);
     return 0;
 }
 
-static int copy_to_user(struct process *p, void *dst, const void *src,
+int sys_copy_to_user(struct process *p, void *dst, const void *src,
                         size_t n)
 {
-    if (!user_range_ok(p, (uint64_t)(uintptr_t)dst, n))
+    if (!sys_user_range_ok(p, (uint64_t)(uintptr_t)dst, n))
         return -EFAULT;
     memcpy(dst, src, n);
     return 0;
 }
 
-static int strncpy_from_user(struct process *p, char *dst, const char *src,
+int sys_strncpy_from_user(struct process *p, char *dst, const char *src,
                              size_t max)
 {
     if (max == 0)
@@ -93,7 +93,7 @@ static int strncpy_from_user(struct process *p, char *dst, const char *src,
     return -ENAMETOOLONG;
 }
 
-static int make_absolute(struct process *p, const char *path, char *out,
+int sys_make_absolute(struct process *p, const char *path, char *out,
                          size_t cap)
 {
     if (!path || !path[0])
@@ -122,7 +122,7 @@ static int make_absolute(struct process *p, const char *path, char *out,
 static int sys_read(struct process *p, struct open_file_desc *ofd,
                     uint64_t buf_addr, uint64_t count)
 {
-    if (!user_range_ok(p, buf_addr, count))
+    if (!sys_user_range_ok(p, buf_addr, count))
         return -EFAULT;
     void *buf = (void *)(uintptr_t)buf_addr;
     if (ofd->kind == OFD_KIND_VFS)
@@ -138,13 +138,25 @@ static int sys_read(struct process *p, struct open_file_desc *ofd,
         ofd->pos += n;
         return (int)n;
     }
+    if (ofd->kind == OFD_KIND_MEMFD) {
+        int64_t n = memfd_pread_obj((struct memfd_obj *)ofd->obj, buf,
+                                    count, ofd->pos);
+        if (n > 0)
+            ofd->pos += (uint64_t)n;
+        return (int)n;
+    }
+    if (ofd->kind == OFD_KIND_SOCKET)
+        return (int)sock_read_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_PIPE)
+        return (int)pipe_read_ofd(ofd, buf, count,
+                                  (ofd->flags & O_NONBLOCK) != 0);
     return -EINVAL;
 }
 
 static int sys_write(struct process *p, struct open_file_desc *ofd,
                      uint64_t buf_addr, uint64_t count)
 {
-    if (!user_range_ok(p, buf_addr, count))
+    if (!sys_user_range_ok(p, buf_addr, count))
         return -EFAULT;
     const void *buf = (const void *)(uintptr_t)buf_addr;
     if (ofd->kind == OFD_KIND_VFS)
@@ -160,6 +172,18 @@ static int sys_write(struct process *p, struct open_file_desc *ofd,
         ofd->pos += n;
         return (int)n;
     }
+    if (ofd->kind == OFD_KIND_MEMFD) {
+        int64_t n = memfd_pwrite_obj((struct memfd_obj *)ofd->obj, buf,
+                                     count, ofd->pos);
+        if (n > 0)
+            ofd->pos += (uint64_t)n;
+        return (int)n;
+    }
+    if (ofd->kind == OFD_KIND_SOCKET)
+        return (int)sock_write_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_PIPE)
+        return (int)pipe_write_ofd(ofd, buf, count,
+                                   (ofd->flags & O_NONBLOCK) != 0);
     return -EINVAL;
 }
 
@@ -183,18 +207,23 @@ static int parse_card_index(const char *path, int *idx_out)
     return 0;
 }
 
-static int sys_open(struct process *p, uint64_t path_addr, uint64_t flags,
-                    uint64_t mode)
+int sys_open_abs(struct process *p, const char *apath, uint64_t flags,
+                 uint64_t mode)
 {
-    char upath[256];
-    int r = strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
-                              sizeof(upath));
-    if (r < 0)
-        return r;
-    char apath[512];
-    r = make_absolute(p, upath, apath, sizeof(apath));
-    if (r < 0)
-        return r;
+    if (strncmp(apath, "/dev/shm/", 9) == 0)
+        return shm_sys_open(p, apath + 9, flags, mode);
+    if (strncmp(apath, "/proc/self/fd/", 14) == 0) {
+        const char *d = apath + 14;
+        long n = 0;
+        bool ok = *d != 0;
+        while (*d >= '0' && *d <= '9') {
+            n = n * 10 + (*d - '0');
+            d++;
+        }
+        if (!ok || *d != 0)
+            return -ENOENT;
+        return procfd_sys_open(p, (int)n);
+    }
     if (strcmp(apath, "/dev/fb0") == 0) {
         if (drm_device_count() < 1)
             return -ENODEV;
@@ -205,7 +234,8 @@ static int sys_open(struct process *p, uint64_t path_addr, uint64_t flags,
         ofd->kind = OFD_KIND_FB;
         ofd->drm_index = 0;
         ofd->vfd = -1;
-        ofd->flags = (uint32_t)flags;
+        ofd->flags = (uint32_t)flags |
+            ((flags & O_CLOEXEC) ? OFD_CLOEXEC : 0);
         ofd->refcount = 1;
         return process_fd_install(p, ofd);
     }
@@ -220,11 +250,70 @@ static int sys_open(struct process *p, uint64_t path_addr, uint64_t flags,
         ofd->kind = OFD_KIND_DRM;
         ofd->drm_index = card;
         ofd->vfd = -1;
-        ofd->flags = (uint32_t)flags;
+        ofd->flags = (uint32_t)flags |
+            ((flags & O_CLOEXEC) ? OFD_CLOEXEC : 0);
         ofd->refcount = 1;
         return process_fd_install(p, ofd);
     }
     return process_fd_open_vfs(p, apath, (int)flags, (vfs_mode_t)mode);
+}
+
+static int sys_open(struct process *p, uint64_t path_addr, uint64_t flags,
+                    uint64_t mode)
+{
+    char upath[256];
+    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
+                              sizeof(upath));
+    if (r < 0)
+        return r;
+    char apath[512];
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
+    if (r < 0)
+        return r;
+    return sys_open_abs(p, apath, flags, mode);
+}
+
+/* Linux x86-64 struct stat: 144 байта, времена в секундах. */
+struct linux_stat {
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t nlink;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t pad0;
+    uint64_t rdev;
+    uint64_t size;
+    uint64_t blksize;
+    uint64_t blocks;
+    int64_t atime;
+    uint64_t atime_nsec;
+    int64_t mtime;
+    uint64_t mtime_nsec;
+    int64_t ctime;
+    uint64_t ctime_nsec;
+    uint64_t reserved[3];
+};
+
+int linux_copy_stat(struct process *p, uint64_t buf_addr,
+                    const struct vfs_stat *st)
+{
+    struct linux_stat ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.dev = st->dev;
+    ls.ino = st->ino;
+    ls.nlink = st->nlink ? st->nlink : 1;
+    ls.mode = st->mode;
+    ls.uid = st->uid;
+    ls.gid = st->gid;
+    ls.rdev = st->rdev;
+    ls.size = st->size;
+    ls.blksize = 4096;
+    ls.blocks = (st->size + 511) / 512;
+    ls.atime = st->atime;
+    ls.mtime = st->mtime;
+    ls.ctime = st->ctime;
+    return sys_copy_to_user(p, (void *)(uintptr_t)buf_addr, &ls, sizeof(ls));
 }
 
 static int sys_fstat(struct process *p, struct open_file_desc *ofd,
@@ -236,6 +325,17 @@ static int sys_fstat(struct process *p, struct open_file_desc *ofd,
         int r = vfs_fstat(ofd->vfd, &st);
         if (r < 0)
             return r;
+    } else if (ofd->kind == OFD_KIND_MEMFD) {
+        struct memfd_obj *o = (struct memfd_obj *)ofd->obj;
+        st.mode = S_IFREG | 0600;
+        st.size = o ? o->size : 0;
+        st.nlink = 1;
+    } else if (ofd->kind == OFD_KIND_SOCKET) {
+        st.mode = S_IFSOCK | 0777;
+        st.nlink = 1;
+    } else if (ofd->kind == OFD_KIND_PIPE) {
+        st.mode = S_IFIFO | 0600;
+        st.nlink = 1;
     } else {
         struct drm_device *dev = drm_get_device(ofd->drm_index);
         struct drm_fb *fb = dev ? drm_primary_fb(dev) : NULL;
@@ -243,7 +343,7 @@ static int sys_fstat(struct process *p, struct open_file_desc *ofd,
         st.size = fb ? fb->size : 0;
         st.nlink = 1;
     }
-    return copy_to_user(p, (void *)(uintptr_t)buf_addr, &st, sizeof(st));
+    return linux_copy_stat(p, buf_addr, &st);
 }
 
 static int sys_lseek(struct process *p, struct open_file_desc *ofd,
@@ -266,6 +366,25 @@ static int sys_lseek(struct process *p, struct open_file_desc *ofd,
         ofd->pos = (uint64_t)np;
         return (int)np;
     }
+    if (ofd->kind == OFD_KIND_MEMFD) {
+        struct memfd_obj *o = (struct memfd_obj *)ofd->obj;
+        int64_t base = 0;
+        int64_t np;
+        if (whence == SEEK_CUR)
+            base = (int64_t)ofd->pos;
+        else if (whence == SEEK_END)
+            base = (int64_t)o->size;
+        else if (whence != SEEK_SET)
+            return -EINVAL;
+        np = base + offset;
+        if (np < 0)
+            return -EINVAL;
+        ofd->pos = (uint64_t)np;
+        return (int)np;
+    }
+    if (ofd->kind == OFD_KIND_SOCKET || ofd->kind == OFD_KIND_EPOLL ||
+        ofd->kind == OFD_KIND_PIPE)
+        return -ESPIPE;
     return -EINVAL;
 }
 
@@ -320,6 +439,10 @@ static int64_t sys_mmap(struct process *p, uint64_t addr, uint64_t len,
         return -EBADF;
     if (ofd->kind == OFD_KIND_FB || ofd->kind == OFD_KIND_DRM)
         return sys_mmap_fb(p, ofd, addr, len, prot, flags, offset);
+    if (ofd->kind == OFD_KIND_MEMFD)
+        return sys_mmap_memfd(p, ofd, addr, len, prot, flags, offset);
+    if (ofd->kind == OFD_KIND_VFS)
+        return sys_mmap_file(p, ofd, addr, len, prot, flags, offset);
     return -ENODEV;
 }
 
@@ -340,7 +463,7 @@ static int sys_ioctl_fb(struct process *p, struct open_file_desc *ofd,
     info.bpp = fb->bpp;
     info.phys = fb->phys;
     info.size = fb->size;
-    return copy_to_user(p, (void *)(uintptr_t)arg, &info, sizeof(info));
+    return sys_copy_to_user(p, (void *)(uintptr_t)arg, &info, sizeof(info));
 }
 
 static int sys_ioctl(struct process *p, struct open_file_desc *ofd,
@@ -360,47 +483,47 @@ static int sys_ioctl(struct process *p, struct open_file_desc *ofd,
         memset(&info, 0, sizeof(info));
         r = drm_ioctl_kernel(dev, cmd, &info);
         if (r == 0)
-            r = copy_to_user(p, (void *)(uintptr_t)arg, &info, sizeof(info));
+            r = sys_copy_to_user(p, (void *)(uintptr_t)arg, &info, sizeof(info));
         return r;
     }
     case DRM_IOCTL_GET_CONNECTOR: {
         struct drm_connector_req req;
         memset(&req, 0, sizeof(req));
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         r = drm_ioctl_kernel(dev, cmd, &req);
         if (r == 0)
-            r = copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
+            r = sys_copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
         return r;
     }
     case DRM_IOCTL_SET_MODE: {
         struct drm_mode_req req;
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         return drm_ioctl_kernel(dev, cmd, &req);
     }
     case DRM_IOCTL_CREATE_FB: {
         struct drm_create_fb_req req;
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         r = drm_ioctl_kernel(dev, cmd, &req);
         if (r == 0)
-            r = copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
+            r = sys_copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
         return r;
     }
     case DRM_IOCTL_DESTROY_FB: {
         struct drm_destroy_fb_req req;
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         return drm_ioctl_kernel(dev, cmd, &req);
     }
     case DRM_IOCTL_SET_CRTC: {
         struct drm_set_crtc_req req;
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         return drm_ioctl_kernel(dev, cmd, &req);
@@ -408,12 +531,12 @@ static int sys_ioctl(struct process *p, struct open_file_desc *ofd,
     case DRM_IOCTL_GET_FB: {
         struct drm_get_fb_req req;
         memset(&req, 0, sizeof(req));
-        r = copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
+        r = sys_copy_from_user(p, &req, (const void *)(uintptr_t)arg, sizeof(req));
         if (r != 0)
             return r;
         r = drm_ioctl_kernel(dev, cmd, &req);
         if (r == 0)
-            r = copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
+            r = sys_copy_to_user(p, (void *)(uintptr_t)arg, &req, sizeof(req));
         return r;
     }
     default:
@@ -431,7 +554,7 @@ static char **copy_user_string_array(struct process *p, uint64_t addr,
     int n = 0;
     while (n < 64) {
         uint64_t one = 0;
-        if (copy_from_user(p, &one, (const void *)(uintptr_t)(addr + (uint64_t)n * 8), 8) != 0)
+        if (sys_copy_from_user(p, &one, (const void *)(uintptr_t)(addr + (uint64_t)n * 8), 8) != 0)
             break;
         ptrs[n] = one;
         if (!one)
@@ -445,7 +568,7 @@ static char **copy_user_string_array(struct process *p, uint64_t addr,
         char *s = (char *)malloc(256);
         if (!s)
             break;
-        if (strncpy_from_user(p, s, (const char *)(uintptr_t)ptrs[i],
+        if (sys_strncpy_from_user(p, s, (const char *)(uintptr_t)ptrs[i],
                               256) < 0) {
             free(s);
             break;
@@ -471,12 +594,12 @@ static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
                           struct syscall_regs *regs)
 {
     char upath[512];
-    int r = strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
+    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
                               sizeof(upath));
     if (r < 0)
         return r;
     char apath[512];
-    r = make_absolute(p, upath, apath, sizeof(apath));
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
     if (r < 0)
         return r;
     int argc = 0, envc = 0;
@@ -496,6 +619,14 @@ static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
     free_string_array(kenvp, envc);
     if (r != 0)
         return r;
+    /* FD_CLOEXEC закрываются при execve. */
+    if (p->fds) {
+        for (int i = 0; i < PROCESS_MAX_FDS; i++) {
+            struct open_file_desc *ofd = p->fds[i];
+            if (ofd && (ofd->flags & OFD_CLOEXEC))
+                process_fd_close(p, i);
+        }
+    }
     cur->fs_base = fs_base;
     wrmsr(MSR_FS_BASE, fs_base);
     if (p->pml4_phys)
@@ -572,7 +703,7 @@ static int getdents_cb(void *ctxp, const char *name, unsigned int name_len,
     memset(tmp, 0, reclen);
     memcpy(tmp, &hdr, 19);
     memcpy(tmp + 19, name, name_len);
-    int r = copy_to_user(ctx->p, (void *)(uintptr_t)at, tmp, reclen);
+    int r = sys_copy_to_user(ctx->p, (void *)(uintptr_t)at, tmp, reclen);
     free(tmp);
     if (r != 0)
         return 1;
@@ -585,7 +716,7 @@ static int sys_getdents64(struct process *p, struct open_file_desc *ofd,
 {
     if (ofd->kind != OFD_KIND_VFS)
         return -ENOTDIR;
-    if (!user_range_ok(p, buf_addr, count))
+    if (!sys_user_range_ok(p, buf_addr, count))
         return -EFAULT;
     struct getdents_ctx ctx;
     ctx.p = p;
@@ -602,31 +733,31 @@ static int sys_stat_path(struct process *p, uint64_t path_addr,
                          uint64_t buf_addr, bool follow)
 {
     char upath[256];
-    int r = strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
+    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
                               sizeof(upath));
     if (r < 0)
         return r;
     char apath[512];
-    r = make_absolute(p, upath, apath, sizeof(apath));
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
     if (r < 0)
         return r;
     struct vfs_stat st;
     r = follow ? vfs_stat(apath, &st) : vfs_lstat(apath, &st);
     if (r < 0)
         return r;
-    return copy_to_user(p, (void *)(uintptr_t)buf_addr, &st, sizeof(st));
+    return linux_copy_stat(p, buf_addr, &st);
 }
 
 static int sys_path_op(struct process *p, uint64_t a1, uint64_t a2,
                        uint64_t a3, int op)
 {
     char upath[256];
-    int r = strncpy_from_user(p, upath, (const char *)(uintptr_t)a1,
+    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)a1,
                               sizeof(upath));
     if (r < 0)
         return r;
     char apath[512];
-    r = make_absolute(p, upath, apath, sizeof(apath));
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
     if (r < 0)
         return r;
     char upath2[256];
@@ -647,11 +778,11 @@ static int sys_path_op(struct process *p, uint64_t a1, uint64_t a2,
     case SYS_rename:
     case SYS_link:
     case SYS_symlink: {
-        r = strncpy_from_user(p, upath2, (const char *)(uintptr_t)a2,
+        r = sys_strncpy_from_user(p, upath2, (const char *)(uintptr_t)a2,
                               sizeof(upath2));
         if (r < 0)
             return r;
-        r = make_absolute(p, upath2, apath2, sizeof(apath2));
+        r = sys_make_absolute(p, upath2, apath2, sizeof(apath2));
         if (r < 0)
             return r;
         if (op == SYS_rename)
@@ -666,7 +797,7 @@ static int sys_path_op(struct process *p, uint64_t a1, uint64_t a2,
         if (n < 0)
             return (int)n;
         tmp[n] = 0;
-        return copy_to_user(p, (void *)(uintptr_t)a2, tmp, (size_t)n + 1);
+        return sys_copy_to_user(p, (void *)(uintptr_t)a2, tmp, (size_t)n + 1);
     }
     case SYS_chdir: {
         r = vfs_chdir(apath);
@@ -750,9 +881,18 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = p ? sys_fork(p, regs) : -ENOMEM;
         break;
     case SYS_exit:
+        /* Выход одного потока; последний поток процесса - как exit_group. */
+        if (p && p->thread_count > 1) {
+            sched_terminate_current();
+            ret = 0;
+            break;
+        }
+        /* fallthrough */
     case SYS_exit_group:
-        if (p)
+        if (p) {
             process_exit(p, (int)(a1 & 0xff));
+            sched_terminate_process_threads(p);
+        }
         process_apply_creds(NULL);
         sched_terminate_current();
         ret = 0;
@@ -773,7 +913,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             if (r == 1) {
                 if (a2) {
                     int status = (code & 0xff) << 8;
-                    int cr = copy_to_user(p, (void *)(uintptr_t)a2, &status,
+                    int cr = sys_copy_to_user(p, (void *)(uintptr_t)a2, &status,
                                           sizeof(status));
                     ret = cr != 0 ? cr : (int64_t)cpid;
                 } else {
@@ -781,7 +921,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                 }
                 break;
             }
-            if (a4 & 1) {
+            if (a3 & 1) { /* WNOHANG */
                 ret = 0;
                 break;
             }
@@ -849,7 +989,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         uint64_t now = sched_get_time_ns();
         ts.sec = (int64_t)(now / 1000000000ULL);
         ts.nsec = (int64_t)(now % 1000000000ULL);
-        ret = copy_to_user(p, (void *)(uintptr_t)a2, &ts, sizeof(ts));
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &ts, sizeof(ts));
         break;
     }
     case SYS_gettimeofday: {
@@ -860,10 +1000,10 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         uint64_t now = sched_get_time_ns();
         tv.sec = (int64_t)(now / 1000000000ULL);
         tv.usec = (int64_t)((now % 1000000000ULL) / 1000);
-        ret = copy_to_user(p, (void *)(uintptr_t)a1, &tv, sizeof(tv));
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, &tv, sizeof(tv));
         if (ret == 0 && a2) {
             uint64_t zero2[2] = {0, 0};
-            if (copy_to_user(p, (void *)(uintptr_t)a2, zero2, 16) != 0)
+            if (sys_copy_to_user(p, (void *)(uintptr_t)a2, zero2, 16) != 0)
                 ret = -EFAULT;
         }
         break;
@@ -874,7 +1014,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             int64_t nsec;
         } req, rem;
         memset(&rem, 0, sizeof(rem));
-        ret = copy_from_user(p, &req, (const void *)(uintptr_t)a1, sizeof(req));
+        ret = sys_copy_from_user(p, &req, (const void *)(uintptr_t)a1, sizeof(req));
         if (ret == 0) {
             uint64_t ms = 0;
             if (req.sec > 0)
@@ -883,7 +1023,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                 ms += (uint64_t)(req.nsec / 1000000);
             sched_sleep_ms(ms);
             if (a2)
-                copy_to_user(p, (void *)(uintptr_t)a2, &rem, sizeof(rem));
+                sys_copy_to_user(p, (void *)(uintptr_t)a2, &rem, sizeof(rem));
             ret = 0;
         }
         break;
@@ -901,19 +1041,58 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             break;
         }
         uint64_t cmd = a2;
-        if (cmd == 3) {
-            ret = (int64_t)ofd->flags;
-        } else if (cmd == 4) {
-            ofd->flags = (uint32_t)a3;
+        if (cmd == 1) { /* F_GETFD */
+            ret = (ofd->flags & OFD_CLOEXEC) ? 1 : 0;
+        } else if (cmd == 2) { /* F_SETFD */
+            if (a3 & 1)
+                ofd->flags |= OFD_CLOEXEC;
+            else
+                ofd->flags &= ~OFD_CLOEXEC;
             ret = 0;
-        } else if (cmd == 0) {
+        } else if (cmd == 3) { /* F_GETFL */
+            ret = (int64_t)(ofd->flags & ~OFD_CLOEXEC);
+        } else if (cmd == 4) { /* F_SETFL: только O_NONBLOCK реально применим */
+            uint32_t want = (uint32_t)a3;
+            if ((want & O_NONBLOCK) && !(ofd->flags & O_NONBLOCK)) {
+                ofd->flags |= O_NONBLOCK;
+                if (ofd->kind == OFD_KIND_SOCKET)
+                    sock_set_nonblock(ofd, true);
+            } else if (!(want & O_NONBLOCK) && (ofd->flags & O_NONBLOCK)) {
+                ofd->flags &= ~O_NONBLOCK;
+                if (ofd->kind == OFD_KIND_SOCKET)
+                    sock_set_nonblock(ofd, false);
+            }
+            ret = 0;
+        } else if (cmd == 0 || cmd == 1030) { /* F_DUPFD[_CLOEXEC] */
+            int want_min = (int)a3;
             int nfd = process_fd_dup(p, (int)a1);
-            while (nfd >= 0 && (uint64_t)nfd < a3) {
+            while (nfd >= 0 && nfd < want_min) {
                 int nf = process_fd_dup(p, (int)a1);
                 process_fd_close(p, nfd);
                 nfd = nf;
             }
+            if (nfd >= 0 && cmd == 1030)
+                ofd->flags |= OFD_CLOEXEC; /* dup разделяет OFD: бит общий */
             ret = nfd;
+        } else if (cmd == 1033) { /* F_ADD_SEALS (memfd) */
+            if (ofd->kind != OFD_KIND_MEMFD) {
+                ret = -EBADF;
+            } else {
+                struct memfd_obj *o = (struct memfd_obj *)ofd->obj;
+                int seals = (int)a3;
+                if ((seals & 0x8) && o->size &&
+                    (o->seals & 0x2)) { /* WRITE при SHRINK-свёрнутом виде */
+                    ret = -EBADF;
+                } else {
+                    o->seals |= seals;
+                    ret = 0;
+                }
+            }
+        } else if (cmd == 1034) { /* F_GET_SEALS */
+            if (ofd->kind != OFD_KIND_MEMFD)
+                ret = -EBADF;
+            else
+                ret = ((struct memfd_obj *)ofd->obj)->seals;
         } else {
             ret = -ENOSYS;
         }
@@ -937,7 +1116,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             ret = -ENOENT;
             break;
         }
-        if (!user_range_ok(p, a1, a2 ? a2 : 1)) {
+        if (!sys_user_range_ok(p, a1, a2 ? a2 : 1)) {
             ret = -EFAULT;
             break;
         }
@@ -946,7 +1125,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             ret = -ERANGE;
             break;
         }
-        ret = copy_to_user(p, (void *)(uintptr_t)a1, p->cwd, n);
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, p->cwd, n);
         if (ret == 0)
             ret = (int64_t)(n - 1);
         break;
@@ -957,9 +1136,16 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_lstat:
         ret = p ? sys_stat_path(p, a1, a2, false) : -ENOENT;
         break;
-    case SYS_ftruncate:
-        ret = -ENOSYS;
+    case SYS_ftruncate: {
+        struct open_file_desc *ofd = process_fd_get(p, (int)a1);
+        if (!ofd)
+            ret = -EBADF;
+        else if (ofd->kind == OFD_KIND_MEMFD)
+            ret = memfd_truncate_obj((struct memfd_obj *)ofd->obj, a2);
+        else
+            ret = -EINVAL; /* VFS: нет fd-truncate в нашем слое */
         break;
+    }
     case SYS_sync:
         vfs_sync();
         ret = 0;
@@ -983,9 +1169,9 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             __asm__ volatile("swapgs");
             ret = 0;
         } else if (a1 == ARCH_GET_FS) {
-            ret = copy_to_user(p, (void *)(uintptr_t)a2, &cur->fs_base, 8);
+            ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &cur->fs_base, 8);
         } else if (a1 == ARCH_GET_GS) {
-            ret = copy_to_user(p, (void *)(uintptr_t)a2, &cur->gs_base, 8);
+            ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &cur->gs_base, 8);
         } else {
             ret = -EINVAL;
         }
@@ -997,7 +1183,10 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         break;
     }
     case SYS_pipe:
-        ret = -ENOSYS;
+        ret = p ? sys_pipe2(p, a1, 0) : -EFAULT;
+        break;
+    case SYS_pipe2:
+        ret = p ? sys_pipe2(p, a1, a2) : -EFAULT;
         break;
     case SYS_uname: {
         char uts[65 * 6];
@@ -1005,9 +1194,165 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         memcpy(uts + 0 * 65, "UltraDesktop", 12);
         memcpy(uts + 2 * 65, "0.1", 3);
         memcpy(uts + 4 * 65, "x86_64", 6);
-        ret = copy_to_user(p, (void *)(uintptr_t)a1, uts, sizeof(uts));
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, uts, sizeof(uts));
         break;
     }
+    case SYS_socket:
+        ret = p ? sys_socket(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_connect:
+        ret = p ? sys_connect(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_accept:
+        ret = p ? sys_accept_sock(p, a1, a2, a3, 0) : -EBADF;
+        break;
+    case SYS_accept4:
+        ret = p ? sys_accept_sock(p, a1, a2, a3, a4) : -EBADF;
+        break;
+    case SYS_sendto:
+        ret = p ? sys_sendto(p, a1, a2, a3, a4, a5, a6) : -EBADF;
+        break;
+    case SYS_recvfrom:
+        ret = p ? sys_recvfrom(p, a1, a2, a3, a4, a5, a6) : -EBADF;
+        break;
+    case SYS_sendmsg:
+        ret = p ? sys_sendmsg(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_recvmsg:
+        ret = p ? sys_recvmsg(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_shutdown:
+        ret = p ? sys_shutdown_sock(p, a1, a2) : -EBADF;
+        break;
+    case SYS_bind:
+        ret = p ? sys_bind(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_listen:
+        ret = p ? sys_listen_sock(p, a1, a2) : -EBADF;
+        break;
+    case SYS_getsockname:
+        ret = p ? sys_getsockname(p, a1, a2, a3, false) : -EBADF;
+        break;
+    case SYS_getpeername:
+        ret = p ? sys_getsockname(p, a1, a2, a3, true) : -EBADF;
+        break;
+    case SYS_socketpair:
+        ret = p ? sys_socketpair(p, a1, a2, a3, a4) : -EBADF;
+        break;
+    case SYS_setsockopt:
+        ret = p ? sys_setsockopt(p, a1, a2, a3, a4, a5) : -EBADF;
+        break;
+    case SYS_getsockopt:
+        ret = p ? sys_getsockopt(p, a1, a2, a3, a4, a5) : -EBADF;
+        break;
+    case SYS_clone:
+        ret = p ? sys_clone(p, cur, regs, a1, a2, a3, a4, a5) : -ENOMEM;
+        break;
+    case SYS_vfork:
+        ret = p ? sys_fork(p, regs) : -ENOMEM;
+        break;
+    case SYS_clone3:
+        ret = p ? sys_clone3(p, cur, regs, a1, a2) : -ENOMEM;
+        break;
+    case SYS_futex:
+        ret = p ? sys_futex(p, cur, a1, a2, a3, a4, a5, a6) : -EFAULT;
+        break;
+    case SYS_epoll_create:
+        ret = p ? sys_epoll_create(p, 0) : -ENOMEM;
+        break;
+    case SYS_epoll_create1:
+        ret = p ? sys_epoll_create(p, a1) : -ENOMEM;
+        break;
+    case SYS_epoll_ctl:
+        ret = p ? sys_epoll_ctl(p, a1, a2, a3, a4) : -EBADF;
+        break;
+    case SYS_epoll_wait:
+        ret = p ? sys_epoll_wait(p, a1, a2, a3, (int64_t)a4, 0) : -EBADF;
+        break;
+    case SYS_epoll_pwait:
+        ret = p ? sys_epoll_wait(p, a1, a2, a3, (int64_t)a4, a5) : -EBADF;
+        break;
+    case SYS_memfd_create:
+        ret = p ? sys_memfd_create(p, a1, a2) : -EFAULT;
+        break;
+    case SYS_poll:
+        ret = p ? sys_poll(p, a1, a2, (int64_t)a3) : -EFAULT;
+        break;
+    case SYS_ppoll:
+        ret = p ? sys_ppoll(p, a1, a2, a3, a4, a5) : -EFAULT;
+        break;
+    case SYS_select:
+        ret = p ? sys_select(p, a1, a2, a3, a4, a5) : -EFAULT;
+        break;
+    case SYS_pselect6:
+        ret = p ? sys_select(p, a1, a2, a3, a4, a5) : -EFAULT;
+        break;
+    case SYS_openat:
+        ret = p ? sys_openat(p, a1, a2, a3, a4) : -EBADF;
+        break;
+    case SYS_newfstatat: {
+        /* dirfd относительных путей не поддержан: только AT_FDCWD/-абсолют. */
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        char upath[256];
+        int r = sys_strncpy_from_user(p, upath,
+                                      (const char *)(uintptr_t)a2,
+                                      sizeof(upath));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        if (upath[0] != '/' &&
+            (int64_t)a1 != -100 /* AT_FDCWD */ &&
+            process_fd_get(p, (int)a1) == NULL) {
+            ret = -EBADF;
+            break;
+        }
+        ret = sys_stat_path(p, (uint64_t)a2, a3, !(a4 & 0x100 /*AT_SYMLINK_NOFOLLOW*/));
+        break;
+    }
+    case SYS_readv:
+        ret = p ? sys_readv(p, a1, a2, a3, 0, -1) : -EBADF;
+        break;
+    case SYS_writev:
+        ret = p ? sys_readv(p, a1, a2, a3, 1, -1) : -EBADF;
+        break;
+    case SYS_pread64:
+        ret = p ? sys_readv(p, a1, a2, a3, 0, (int64_t)a4) : -EBADF;
+        break;
+    case SYS_pwrite64:
+        ret = p ? sys_readv(p, a1, a2, a3, 1, (int64_t)a4) : -EBADF;
+        break;
+    case SYS_getrandom:
+        ret = p ? sys_getrandom(p, a1, a2, a3) : -EFAULT;
+        break;
+    case SYS_prlimit64: {
+        /* 자원: 0=CPU..9=STACK. Отдаём щедрые/осмысленные пределы. */
+        if (!p) {
+            ret = -ESRCH;
+            break;
+        }
+        uint64_t lim[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
+        if (a4 == 7) /* RLIMIT_STACK */
+            lim[0] = lim[1] = 8ull << 20;
+        ret = 0;
+        if (a3) {
+            int cr = sys_copy_to_user(p, (void *)(uintptr_t)a3, lim, 16);
+            if (cr != 0)
+                ret = cr;
+        }
+        break;
+    }
+    case SYS_set_tid_address:
+        if (cur) {
+            cur->clear_tid_addr = a1;
+            ret = (int64_t)cur->tid;
+        } else {
+            ret = -ESRCH;
+        }
+        break;
     default:
         ret = -ENOSYS;
         break;

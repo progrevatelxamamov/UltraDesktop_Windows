@@ -30,8 +30,20 @@
 #define OFD_KIND_VFS           0
 #define OFD_KIND_DRM           1
 #define OFD_KIND_FB            2
+#define OFD_KIND_SOCKET        3
+#define OFD_KIND_EPOLL         4
+#define OFD_KIND_MEMFD         5
+#define OFD_KIND_PIPE          6
+
+/* Внутренний флаг региона: страницы принадлежат объекту (memfd), unmap их
+   не освобождает; aux держит ссылку на объект. */
+#define REGION_SHARED_PAGES    0x40000000u
+/* Внутренний бит в flags открытого файла: FD_CLOEXEC (O_CLOEXEC из open). */
+#define OFD_CLOEXEC            0x80000000u
 
 struct process;
+struct memfd_obj;
+struct file_map_obj;
 
 struct open_file_desc {
     struct vfs_file *file;
@@ -41,6 +53,8 @@ struct open_file_desc {
     int drm_index;
     int refcount;
     uint64_t pos;
+    int lwip_sock;              /* OFD_KIND_SOCKET: дескриптор lwIP */
+    void *obj;                  /* epoll_set* / memfd_obj* / pipe_obj* */
 };
 
 typedef struct cred {
@@ -55,8 +69,47 @@ struct vm_region {
     uint64_t end;
     uint32_t prot;
     uint32_t flags;
+    uint64_t file_off; /* смещение в бэкенде (memfd/файл), 0 иначе */
+    void *aux;         /* memfd_obj* или file_map_obj*; держит ссылку */
     struct vm_region *next;
 };
+
+/* Объект memfd/shm_open: физические страницы, общие между процессами. */
+struct memfd_obj {
+    uint64_t *pages; /* массив физ. адресов страниц */
+    uint32_t npages; /* выделено страниц */
+    uint64_t size;   /* размер файла */
+    int refs;        /* OFD + регионы + реестр shm */
+    int seals;
+    char name[64];
+    struct memfd_obj *next; /* реестр /dev/shm по имени */
+};
+
+struct memfd_obj *memfd_create_obj(const char *name);
+void memfd_ref(struct memfd_obj *o);
+void memfd_unref(struct memfd_obj *o);
+int memfd_truncate_obj(struct memfd_obj *o, uint64_t size);
+int memfd_ensure_obj(struct memfd_obj *o, uint64_t page_index);
+/* Чтение/запись по смещению; возвращает байты или -errno. */
+int64_t memfd_pread_obj(struct memfd_obj *o, void *buf, uint64_t count,
+                        uint64_t off);
+int64_t memfd_pwrite_obj(struct memfd_obj *o, const void *buf, uint64_t count,
+                         uint64_t off);
+/* Реестр shm_open: находит/создаёт по имени, возвращает с ссылкой. */
+struct memfd_obj *shm_registry_get(const char *name, bool create);
+int shm_registry_remove(const char *name);
+
+/* Файловый mmap: регионы держат OFD (ссылка), MAP_SHARED пишется обратно. */
+struct file_map_obj {
+    struct open_file_desc *ofd;
+    int refs;           /* регионы, держащие объект */
+    uint64_t orig_size; /* размер файла при mmap: за границу не пишем */
+};
+
+/* Пробуждение futex-ожидающих по адресу (sys_linux.c): CLONE_CHILD_CLEARTID. */
+void futex_wake_addr(struct process *p, uint64_t uaddr, int n);
+void file_map_ref(struct file_map_obj *o);
+void file_map_unref(struct file_map_obj *o);
 
 struct process {
     uint64_t pid;
@@ -108,6 +161,13 @@ uint64_t process_translate(struct process *p, uint64_t va);
 void *process_kva(struct process *p, uint64_t va);
 int process_add_region(struct process *p, uint64_t start, uint64_t end,
                        uint32_t prot, uint32_t flags);
+int process_add_region_ex(struct process *p, uint64_t start, uint64_t end,
+                          uint32_t prot, uint32_t flags, void *aux,
+                          uint64_t file_off);
+/* Освобождение объектов видов OFD из process_ofd_release (sys_linux.c). */
+void epoll_obj_release(void *obj);
+void socket_obj_release(int lwip_sock);
+void pipe_obj_release(void *obj);
 uint64_t process_anon_map(struct process *p, uint64_t addr, uint64_t size,
                           uint32_t prot, uint32_t flags);
 int process_unmap(struct process *p, uint64_t addr, uint64_t size);

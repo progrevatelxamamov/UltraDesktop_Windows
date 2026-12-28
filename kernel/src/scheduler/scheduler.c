@@ -101,8 +101,12 @@ static void sleep_wake_expired(uint64_t now_ns) {
         if (t->wakeup_time_ns <= now_ns) {
             *pp = t->sleep_next;
             t->sleep_next = NULL;
-            t->state = THREAD_STATE_READY;
-            ready_push(t);
+            if (t == g_current_thread)
+                t->state = THREAD_STATE_RUNNING;
+            else {
+                t->state = THREAD_STATE_READY;
+                ready_push(t);
+            }
         } else {
             pp = &t->sleep_next;
         }
@@ -216,6 +220,21 @@ void sched_tick(struct interrupt_frame *frame) {
     }
     process_reap_zombies();
 
+    /* Текущий заблокирован (futex/epoll) или спит — отдать CPU готовому,
+       иначе ждущий поток держал бы процессор в hlt-петле (futex WAIT). */
+    if (cur->state == THREAD_STATE_BLOCKED ||
+        cur->state == THREAD_STATE_SLEEPING) {
+        thread_t *next = ready_pop();
+        if (next && next != cur) {
+            next->state = THREAD_STATE_RUNNING;
+            next->time_slice = DEFAULT_TIME_SLICE;
+            g_current_thread = next;
+            g_switch_rsp = next->saved_rsp;
+            sched_apply_thread_context(next);
+        }
+        return;
+    }
+
     /* Если текущий умер — переключаемся на готового, не тратя slice */
     if (cur->state == THREAD_STATE_DEAD) {
         thread_t *next = ready_pop();
@@ -273,6 +292,77 @@ void sched_sleep_ms(uint64_t ms) {
 void sched_yield(void) {
     /* Простейший yield — дождаться тика. */
     __asm__ volatile("hlt");
+}
+
+/* Блокировка текущего потока до sched_wake_thread (futex). Тик отдаёт CPU
+   готовому, пока состояние BLOCKED; пробуждённый возвращается сюда. */
+void sched_block_current(void) {
+    thread_t *cur = g_current_thread;
+    if (!cur)
+        return;
+    cur->state = THREAD_STATE_BLOCKED;
+    while (cur->state == THREAD_STATE_BLOCKED) {
+        __asm__ volatile("sti");
+        __asm__ volatile("hlt");
+        __asm__ volatile("cli");
+    }
+}
+
+void sched_wake_thread(thread_t *t) {
+    if (!t || t->state != THREAD_STATE_BLOCKED)
+        return;
+    t->state = THREAD_STATE_READY;
+    ready_push(t);
+}
+
+/* Как sched_block_current, но с дедлайном futex WAIT: возвращает true,
+   если разбудили (состояние сменили снаружи), false по таймауту. */
+bool sched_block_current_until(uint64_t deadline_ns) {
+    thread_t *cur = g_current_thread;
+    if (!cur)
+        return true;
+    cur->state = THREAD_STATE_BLOCKED;
+    while (cur->state == THREAD_STATE_BLOCKED &&
+           sched_get_time_ns() < deadline_ns) {
+        __asm__ volatile("sti");
+        __asm__ volatile("hlt");
+        __asm__ volatile("cli");
+    }
+    if (cur->state == THREAD_STATE_BLOCKED) {
+        cur->state = THREAD_STATE_RUNNING; /* таймаут: мы сами выходим */
+        return false;
+    }
+    return true;
+}
+
+/* exit_group: убить все потоки процесса, кроме текущего (он сам умрёт
+   через sched_terminate_current у вызывающего). */
+void sched_terminate_process_threads(struct process *p) {
+    if (!p)
+        return;
+    thread_t *cur = g_current_thread;
+    for (uint64_t tid = 1; tid < g_next_tid; tid++) {
+        thread_t *t = (thread_t *)xarray_get(&g_threads, tid);
+        if (!t || t == cur || t->process != p)
+            continue;
+        if (t->state == THREAD_STATE_BLOCKED)
+            ready_remove(t);
+        else if (t->state == THREAD_STATE_SLEEPING) {
+            /* снять со sleep-очереди */
+            thread_t **pp = &g_sleep_head;
+            while (*pp && *pp != t)
+                pp = &(*pp)->sleep_next;
+            if (*pp)
+                *pp = t->sleep_next;
+            t->sleep_next = NULL;
+        } else if (t->state == THREAD_STATE_READY) {
+            ready_remove(t);
+        }
+        t->state = THREAD_STATE_DEAD;
+        t->process_detached = true; /* on_thread_exit уже не нужен: процесс умирает целиком */
+        if (p->thread_count > 0)
+            p->thread_count--;
+    }
 }
 
 void sched_thread_exit(void) {

@@ -110,21 +110,54 @@ static struct vm_region *region_find(struct process *p, uint64_t va)
     return NULL;
 }
 
-int process_add_region(struct process *p, uint64_t start, uint64_t end,
-                       uint32_t prot, uint32_t flags)
+static void region_aux_ref(struct vm_region *r)
+{
+    if (!r || !r->aux)
+        return;
+    if (r->flags & REGION_SHARED_PAGES)
+        memfd_ref((struct memfd_obj *)r->aux);
+    else
+        file_map_ref((struct file_map_obj *)r->aux);
+}
+
+static void region_aux_unref(struct vm_region *r)
+{
+    if (!r || !r->aux)
+        return;
+    if (r->flags & REGION_SHARED_PAGES)
+        memfd_unref((struct memfd_obj *)r->aux);
+    else
+        file_map_unref((struct file_map_obj *)r->aux);
+    r->aux = NULL;
+}
+
+int process_add_region_ex(struct process *p, uint64_t start, uint64_t end,
+                          uint32_t prot, uint32_t flags, void *aux,
+                          uint64_t file_off)
 {
     if (!p || end <= start)
         return -EINVAL;
     struct vm_region *r = (struct vm_region *)malloc(sizeof(*r));
     if (!r)
         return -ENOMEM;
+    memset(r, 0, sizeof(*r));
     r->start = start;
     r->end = end;
     r->prot = prot;
     r->flags = flags;
+    r->aux = aux;
+    r->file_off = file_off;
+    if (aux)
+        region_aux_ref(r);
     r->next = p->regions;
     p->regions = r;
     return 0;
+}
+
+int process_add_region(struct process *p, uint64_t start, uint64_t end,
+                       uint32_t prot, uint32_t flags)
+{
+    return process_add_region_ex(p, start, end, prot, flags, NULL, 0);
 }
 
 static void regions_trim(struct process *p, uint64_t start, uint64_t end)
@@ -138,10 +171,12 @@ static void regions_trim(struct process *p, uint64_t start, uint64_t end)
         }
         if (start <= r->start && end >= r->end) {
             *pp = r->next;
+            region_aux_unref(r);
             free(r);
             continue;
         }
         if (start <= r->start) {
+            r->file_off += end - r->start;
             r->start = end;
             pp = &r->next;
             continue;
@@ -160,11 +195,51 @@ static void regions_trim(struct process *p, uint64_t start, uint64_t end)
         }
         *right = *r;
         right->start = end;
+        right->file_off = r->file_off + (end - r->start);
         right->next = r->next;
         r->next = right;
         r->end = start;
+        region_aux_ref(right);
         pp = &right->next;
     }
+}
+
+/* MAP_SHARED файловая область: записать страницы обратно в файл перед
+   снятием (позицию общего vfd сохраняем/восстанавливаем). */
+static void region_writeback(struct process *p, struct vm_region *r,
+                             uint64_t va0, uint64_t va1)
+{
+    struct file_map_obj *fo;
+    struct open_file_desc *ofd;
+    uint64_t s, e;
+    int64_t cur;
+    if (!r->aux || (r->flags & REGION_SHARED_PAGES) ||
+        !(r->flags & MAP_SHARED))
+        return;
+    fo = (struct file_map_obj *)r->aux;
+    ofd = fo->ofd;
+    if (!ofd || ofd->kind != OFD_KIND_VFS || ofd->vfd < 0)
+        return;
+    s = r->start > va0 ? r->start : va0;
+    e = r->end < va1 ? r->end : va1;
+    s &= ~(PAGE_SIZE - 1);
+    cur = vfs_lseek(ofd->vfd, 0, SEEK_CUR);
+    for (uint64_t va = s; va < e; va += PAGE_SIZE) {
+        uint64_t foff = r->file_off + (va - r->start);
+        uint64_t n = PAGE_SIZE;
+        void *kva;
+        if (foff >= fo->orig_size)
+            continue;
+        if (foff + n > fo->orig_size)
+            n = fo->orig_size - foff;
+        kva = process_kva(p, va);
+        if (!kva)
+            continue;
+        vfs_lseek(ofd->vfd, (int64_t)foff, SEEK_SET);
+        vfs_write(ofd->vfd, kva, (size_t)n);
+    }
+    if (cur >= 0)
+        vfs_lseek(ofd->vfd, cur, SEEK_SET);
 }
 
 int process_unmap(struct process *p, uint64_t addr, uint64_t size)
@@ -175,21 +250,22 @@ int process_unmap(struct process *p, uint64_t addr, uint64_t size)
     uint64_t end = align_up(addr + size);
     if (end < start)
         return -EINVAL;
+    for (struct vm_region *r = p->regions; r; r = r->next)
+        region_writeback(p, r, start, end);
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
         uint64_t phys = process_translate(p, va);
         uint64_t *leaf = leaf_entry(p, va);
-        int present_huge = 0;
         if (!leaf) {
             struct vm_region *r = region_find(p, va);
-            if (phys && r && !(r->flags & MAP_DEVICE))
+            if (phys && r && !(r->flags & MAP_DEVICE) &&
+                !(r->flags & REGION_SHARED_PAGES))
                 pmm_free((void *)(uintptr_t)phys, 1);
-            present_huge = phys != 0;
-            (void)present_huge;
             continue;
         }
         if (phys) {
             struct vm_region *r = region_find(p, va);
-            if (r && !(r->flags & MAP_DEVICE))
+            if (r && !(r->flags & MAP_DEVICE) &&
+                !(r->flags & REGION_SHARED_PAGES))
                 pmm_free((void *)(uintptr_t)phys, 1);
             else if (!r)
                 pmm_free((void *)(uintptr_t)phys, 1);
@@ -225,10 +301,12 @@ static void regions_set_prot(struct process *p, uint64_t start, uint64_t end,
             }
             *right = *r;
             right->start = end;
+            right->file_off = r->file_off + (end - r->start);
             right->next = r->next;
             r->next = right;
             r->prot = prot;
             r->end = end;
+            region_aux_ref(right);
             pp = &right->next;
             continue;
         }
@@ -241,9 +319,11 @@ static void regions_set_prot(struct process *p, uint64_t start, uint64_t end,
             }
             *right = *r;
             right->start = start;
+            right->file_off = r->file_off + (start - r->start);
             right->next = r->next;
             r->next = right;
             r->end = start;
+            region_aux_ref(right);
             pp = &r->next;
             continue;
         }
@@ -262,11 +342,15 @@ static void regions_set_prot(struct process *p, uint64_t start, uint64_t end,
         mid->start = start;
         mid->end = end;
         mid->prot = prot;
+        mid->file_off = r->file_off + (start - r->start);
         right->start = end;
+        right->file_off = r->file_off + (end - r->start);
         right->next = r->next;
         r->next = mid;
         mid->next = right;
         r->end = start;
+        region_aux_ref(mid);
+        region_aux_ref(right);
         pp = &right->next;
     }
 }
@@ -431,6 +515,7 @@ static void regions_free_all(struct process *p)
     struct vm_region *r = p->regions;
     while (r) {
         struct vm_region *n = r->next;
+        region_aux_unref(r);
         free(r);
         r = n;
     }
@@ -596,8 +681,239 @@ void process_ofd_release(struct open_file_desc *ofd)
     if (ofd->refcount <= 0) {
         if (ofd->kind == OFD_KIND_VFS && ofd->vfd >= 0)
             vfs_close(ofd->vfd);
+        else if (ofd->kind == OFD_KIND_SOCKET)
+            socket_obj_release(ofd->lwip_sock);
+        else if (ofd->kind == OFD_KIND_EPOLL)
+            epoll_obj_release(ofd->obj);
+        else if (ofd->kind == OFD_KIND_MEMFD)
+            memfd_unref((struct memfd_obj *)ofd->obj);
+        else if (ofd->kind == OFD_KIND_PIPE)
+            pipe_obj_release(ofd->obj);
         free(ofd);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* memfd / shm_open: общие физические страницы между процессами        */
+/* ------------------------------------------------------------------ */
+
+#define MEMFD_SEAL_WRITE 0x8
+#define MEMFD_SEAL_GROW 0x4
+#define MEMFD_SEAL_SHRINK 0x2
+
+static struct memfd_obj *g_shm_registry;
+
+struct memfd_obj *memfd_create_obj(const char *name)
+{
+    struct memfd_obj *o =
+        (struct memfd_obj *)calloc(1, sizeof(*o));
+    if (!o)
+        return NULL;
+    o->refs = 1;
+    if (name) {
+        size_t n = strlen(name);
+        if (n >= sizeof(o->name))
+            n = sizeof(o->name) - 1;
+        memcpy(o->name, name, n);
+        o->name[n] = 0;
+    }
+    return o;
+}
+
+void memfd_ref(struct memfd_obj *o)
+{
+    if (o)
+        o->refs++;
+}
+
+void memfd_unref(struct memfd_obj *o)
+{
+    if (!o)
+        return;
+    if (--o->refs > 0)
+        return;
+    for (uint32_t i = 0; i < o->npages; i++)
+        if (o->pages && o->pages[i])
+            pmm_free((void *)(uintptr_t)o->pages[i], 1);
+    free(o->pages);
+    free(o);
+}
+
+int memfd_ensure_obj(struct memfd_obj *o, uint64_t page_index)
+{
+    if (!o || page_index > (64ull << 20) / PAGE_SIZE)
+        return -ENOMEM;
+    if (page_index < o->npages && o->pages[page_index])
+        return 0;
+    uint32_t need = (uint32_t)page_index + 1;
+    uint64_t *np = (uint64_t *)realloc(o->pages,
+                                       (size_t)need * sizeof(uint64_t));
+    if (!np)
+        return -ENOMEM;
+    for (uint32_t i = o->npages; i < need; i++)
+        np[i] = 0;
+    o->pages = np;
+    o->npages = need;
+    for (uint64_t i = 0; i <= page_index; i++) {
+        if (!o->pages[i]) {
+            void *mem = pmm_alloc(1);
+            if (!mem)
+                return -ENOMEM;
+            o->pages[i] = (uint64_t)(uintptr_t)mem;
+            memset((void *)(uintptr_t)(o->pages[i] + pmm_get_hhdmoffset()),
+                   0, PAGE_SIZE);
+        }
+    }
+    return 0;
+}
+
+int memfd_truncate_obj(struct memfd_obj *o, uint64_t size)
+{
+    if (!o)
+        return -EINVAL;
+    if (size < o->size && (o->seals & MEMFD_SEAL_SHRINK))
+        return -EPERM;
+    if (size > o->size && (o->seals & MEMFD_SEAL_GROW))
+        return -EPERM;
+    uint64_t keep_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (size < o->size) {
+        uint64_t tail = size & (PAGE_SIZE - 1);
+        if (tail && keep_pages > 0 && o->pages) {
+            uint64_t phys = o->pages[keep_pages - 1];
+            if (phys)
+                memset((void *)(uintptr_t)(phys + pmm_get_hhdmoffset()) +
+                           tail,
+                       0, PAGE_SIZE - tail);
+        }
+        for (uint32_t i = (uint32_t)keep_pages; i < o->npages; i++) {
+            if (o->pages && o->pages[i]) {
+                pmm_free((void *)(uintptr_t)o->pages[i], 1);
+                o->pages[i] = 0;
+            }
+        }
+        o->npages = (uint32_t)keep_pages;
+    } else if (size > o->size && keep_pages > 0) {
+        int r = memfd_ensure_obj(o, keep_pages - 1);
+        if (r != 0)
+            return r;
+    }
+    o->size = size;
+    return 0;
+}
+
+int64_t memfd_pread_obj(struct memfd_obj *o, void *buf, uint64_t count,
+                        uint64_t off)
+{
+    if (!o || !buf)
+        return -EFAULT;
+    if (off >= o->size)
+        return 0;
+    if (count > o->size - off)
+        count = o->size - off;
+    uint64_t done = 0;
+    uint8_t *dst = (uint8_t *)buf;
+    while (done < count) {
+        uint64_t pos = off + done;
+        uint64_t idx = pos / PAGE_SIZE;
+        uint64_t within = pos % PAGE_SIZE;
+        uint64_t chunk = PAGE_SIZE - within;
+        uint64_t phys;
+        if (chunk > count - done)
+            chunk = count - done;
+        if (idx >= o->npages || (phys = o->pages[idx]) == 0) {
+            memset(dst + done, 0, (size_t)chunk);
+        } else {
+            memcpy(dst + done,
+                   (void *)(uintptr_t)(phys + pmm_get_hhdmoffset() + within),
+                   (size_t)chunk);
+        }
+        done += chunk;
+    }
+    return (int64_t)done;
+}
+
+int64_t memfd_pwrite_obj(struct memfd_obj *o, const void *buf, uint64_t count,
+                         uint64_t off)
+{
+    if (!o || !buf)
+        return -EFAULT;
+    if (o->seals & MEMFD_SEAL_WRITE)
+        return -EPERM;
+    if (count == 0)
+        return 0;
+    uint64_t done = 0;
+    const uint8_t *src = (const uint8_t *)buf;
+    while (done < count) {
+        uint64_t pos = off + done;
+        uint64_t idx = pos / PAGE_SIZE;
+        uint64_t within = pos % PAGE_SIZE;
+        uint64_t chunk = PAGE_SIZE - within;
+        int r;
+        if (chunk > count - done)
+            chunk = count - done;
+        r = memfd_ensure_obj(o, idx);
+        if (r != 0)
+            return done ? (int64_t)done : r;
+        memcpy((void *)(uintptr_t)(o->pages[idx] + pmm_get_hhdmoffset() +
+                                    within),
+               src + done, (size_t)chunk);
+        done += chunk;
+    }
+    if (off + done > o->size)
+        o->size = off + done;
+    return (int64_t)done;
+}
+
+struct memfd_obj *shm_registry_get(const char *name, bool create)
+{
+    for (struct memfd_obj *o = g_shm_registry; o; o = o->next) {
+        if (strcmp(o->name, name) == 0) {
+            o->refs++;
+            return o;
+        }
+    }
+    if (!create)
+        return NULL;
+    struct memfd_obj *o = memfd_create_obj(name);
+    if (!o)
+        return NULL;
+    o->refs++; /* ссылка реестра поверх возвращаемой */
+    o->next = g_shm_registry;
+    g_shm_registry = o;
+    return o;
+}
+
+int shm_registry_remove(const char *name)
+{
+    struct memfd_obj **pp = &g_shm_registry;
+    while (*pp) {
+        if (strcmp((*pp)->name, name) == 0) {
+            struct memfd_obj *o = *pp;
+            *pp = o->next;
+            o->next = NULL;
+            memfd_unref(o); /* снять ссылку реестра */
+            return 0;
+        }
+        pp = &(*pp)->next;
+    }
+    return -ENOENT;
+}
+
+void file_map_ref(struct file_map_obj *o)
+{
+    if (o)
+        o->refs++;
+}
+
+void file_map_unref(struct file_map_obj *o)
+{
+    if (!o)
+        return;
+    if (--o->refs > 0)
+        return;
+    if (o->ofd)
+        process_ofd_release(o->ofd);
+    free(o);
 }
 
 int process_fd_install(struct process *p, struct open_file_desc *ofd)
@@ -673,7 +989,7 @@ int process_fd_open_vfs(struct process *p, const char *path, int flags, vfs_mode
     }
     ofd->file = vfs_fd_file(vfd);
     ofd->vfd = vfd;
-    ofd->flags = (uint32_t)flags;
+    ofd->flags = (uint32_t)flags | ((flags & 02000000) ? OFD_CLOEXEC : 0);
     ofd->kind = OFD_KIND_VFS;
     ofd->refcount = 1;
     int fd = process_fd_install(p, ofd);
@@ -699,23 +1015,30 @@ void process_setup_stdio(struct process *p)
     }
 }
 
+static int copy_region_sameness(struct process *parent, struct process *child,
+                                struct vm_region *r)
+{
+    /* memfd/устройства: те же физ. страницы в ребёнке (общий объект). */
+    if (process_add_region_ex(child, r->start, r->end, r->prot, r->flags,
+                              r->aux, r->file_off) != 0)
+        return -ENOMEM;
+    uint32_t pte = process_prot_to_pte(r->prot);
+    for (uint64_t va = r->start; va < r->end; va += PAGE_SIZE) {
+        uint64_t phys = process_translate(parent, va);
+        if (!phys)
+            continue;
+        if (vmm_map_page(child->pml4, phys, va, pte) != 0)
+            return -ENOMEM;
+    }
+    return 0;
+}
+
 static int copy_region_pages(struct process *parent, struct process *child,
                              struct vm_region *r)
 {
     uint64_t size = r->end - r->start;
-    if (r->flags & MAP_DEVICE) {
-        if (process_add_region(child, r->start, r->end, r->prot, r->flags) != 0)
-            return -ENOMEM;
-        uint32_t pte = process_prot_to_pte(r->prot);
-        for (uint64_t va = r->start; va < r->end; va += PAGE_SIZE) {
-            uint64_t phys = process_translate(parent, va);
-            if (!phys)
-                continue;
-            if (vmm_map_page(child->pml4, phys, va, pte) != 0)
-                return -ENOMEM;
-        }
-        return 0;
-    }
+    if ((r->flags & MAP_DEVICE) || (r->flags & REGION_SHARED_PAGES))
+        return copy_region_sameness(parent, child, r);
     uint64_t got = process_anon_map(child, r->start, size, r->prot,
                                     MAP_FIXED | (r->flags & MAP_ANONYMOUS));
     if (!got)
@@ -725,6 +1048,15 @@ static int copy_region_pages(struct process *parent, struct process *child,
         void *dst = process_kva(child, va);
         if (src && dst)
             memcpy(dst, src, PAGE_SIZE);
+    }
+    if (r->aux) {
+        /* Файловый mmap ребёнка: свой регион-дубль, тот же бэкенд. */
+        struct vm_region *cr = region_find(child, r->start);
+        if (cr && !cr->aux) {
+            cr->aux = r->aux;
+            cr->file_off = r->file_off;
+            region_aux_ref(cr);
+        }
     }
     return 0;
 }
@@ -836,6 +1168,16 @@ void process_on_thread_exit(thread_t *t)
     if (!t || !t->process)
         return;
     struct process *p = t->process;
+    /* CLONE_CHILD_CLEARTID: занулить tid-слово и разбудить futex-ищущих
+       (на этом держатся pthread_join). */
+    if (t->clear_tid_addr) {
+        uint64_t addr = t->clear_tid_addr;
+        t->clear_tid_addr = 0;
+        void *kva = process_kva(p, addr);
+        if (kva)
+            *(volatile int *)kva = 0;
+        futex_wake_addr(p, addr, 1);
+    }
     if (p->thread_count > 0)
         p->thread_count--;
     if (p->thread_count == 0 && p->exited) {

@@ -4240,4 +4240,11 @@ lwip_socket_drop_registered_mld6_memberships(int s)
 }
 #endif /* LWIP_IPV6_MLD */
 
+/* Доступ к errno именно этой TU для наших syscall-обёрток: ядро держит
+   errno static в каждом TU, снаружи код ошибки lwIP_* не прочитать. */
+int ud_lwip_errno(void)
+{
+    return errno;
+}
+
 #endif /* LWIP_SOCKET */
