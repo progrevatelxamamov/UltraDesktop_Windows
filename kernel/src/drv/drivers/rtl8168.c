@@ -198,7 +198,9 @@ static void eri_mod(rtl8168_dev_t *n, uint32_t addr, uint32_t clear, uint32_t se
 
 static bool rtl8168_load_firmware(rtl8168_dev_t *n) {
     const uint8_t *fw = yvak_rtl8168h_fw;
-    uint64_t size = (uint64_t)(yvak_rtl8168h_fw_end - yvak_rtl8168h_fw);
+    uint64_t size = 0;
+    if ((uintptr_t)yvak_rtl8168h_fw_end > (uintptr_t)fw)
+        size = (uint64_t)((uintptr_t)yvak_rtl8168h_fw_end - (uintptr_t)fw);
 
     if (size < 45 || le32(fw) != 0) return true;
 
