@@ -10,3 +10,6 @@
 # they are too large to commit.
 /osdata/firmware/nvidia/*.bin
 /osdata/firmware/nvidia/*/*.bin
+# userprogs binaries: built into osdata/bin by `make -C userprogs`
+/osdata/bin/*
+!/osdata/bin/.gitkeep
