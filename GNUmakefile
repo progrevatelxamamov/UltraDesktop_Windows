@@ -33,6 +33,16 @@ override HDD_PART_SECTORS := $(shell echo $$(( ($(HDD_SIZE) - 2) * $(HDD_CYLINDE
 override HDD_PART_END := $(shell echo $$(( $(HDD_PART_START) + $(HDD_PART_SECTORS) - 1 )))
 override HDD_PART_OFFSET := $(shell echo $$(( $(HDD_PART_START) * 512 )))
 
+# User controllable size of the .img disk, in MiB. Bigger than the HDD default
+# because the ESP also carries the NVIDIA GSP firmware payload from osdata/
+# (gsp-570.144.bin alone is around a hundred megabytes).
+IMG_SIZE := 512
+
+override IMG_PART_START := $(HDD_CYLINDER_SECTORS)
+override IMG_PART_SECTORS := $(shell echo $$(( ($(IMG_SIZE) - 2) * $(HDD_CYLINDER_SECTORS) )))
+override IMG_PART_END := $(shell echo $$(( $(IMG_PART_START) + $(IMG_PART_SECTORS) - 1 )))
+override IMG_PART_OFFSET := $(shell echo $$(( $(IMG_PART_START) * 512 )))
+
 # Toolchain for building the 'limine' executable for the host.
 HOST_CC := cc
 HOST_CFLAGS := -g -O2 -pipe
@@ -41,10 +51,16 @@ HOST_LDFLAGS :=
 HOST_LIBS :=
 
 .PHONY: all
-all: $(IMAGE_NAME).iso
+all: $(IMAGE_NAME).img
+
+.PHONY: all-img
+all-img: $(IMAGE_NAME).img
 
 .PHONY: all-hdd
 all-hdd: $(IMAGE_NAME).hdd
+
+.PHONY: all-iso
+all-iso: $(IMAGE_NAME).iso
 
 .PHONY: run
 run: $(IMAGE_NAME).iso
@@ -76,6 +92,21 @@ run-hdd-uefi: edk2-ovmf-bins $(IMAGE_NAME).hdd
 		$(QEMU_MACHINE_FLAGS) \
 		$(QEMU_UEFI_FLAGS) \
 		-hda $(IMAGE_NAME).hdd \
+		$(QEMUFLAGS)
+
+.PHONY: run-img
+run-img: $(IMAGE_NAME).img
+	qemu-system-x86_64 \
+		$(QEMU_MACHINE_FLAGS) \
+		-hda $(IMAGE_NAME).img \
+		$(QEMUFLAGS)
+
+.PHONY: run-img-uefi
+run-img-uefi: edk2-ovmf-bins $(IMAGE_NAME).img
+	qemu-system-x86_64 \
+		$(QEMU_MACHINE_FLAGS) \
+		$(QEMU_UEFI_FLAGS) \
+		-hda $(IMAGE_NAME).img \
 		$(QEMUFLAGS)
 
 .INTERMEDIATE: edk2-ovmf-bins.tar.gz
@@ -137,10 +168,26 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
 
+# Default disk image: same ESP layout as .hdd, plus everything from osdata/
+# copied onto the FAT partition (NVIDIA GSP firmware lives there and is loaded
+# at runtime through VFS; it is not built into the kernel).
+$(IMAGE_NAME).img: limine-binary/limine kernel
+	rm -f $(IMAGE_NAME).img
+	dd if=/dev/zero bs=1024k count=0 seek=$(IMG_SIZE) of=$(IMAGE_NAME).img
+	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -m 1
+	./limine-binary/limine bios-install $(IMAGE_NAME).img
+	mformat -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) -T $(IMG_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
+	mmd -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) kernel/bin/kernel ::/boot
+	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine.conf limine-binary/limine-bios.sys ::/boot/limine
+	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
+	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
+	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/* ::/; fi
+
 .PHONY: clean
 clean:
 	$(MAKE) -C kernel clean
-	rm -rf iso_root $(IMAGE_NAME).iso $(IMAGE_NAME).hdd
+	rm -rf iso_root $(IMAGE_NAME).iso $(IMAGE_NAME).hdd $(IMAGE_NAME).img
 
 .PHONY: distclean
 distclean: clean

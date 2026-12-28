@@ -101,6 +101,8 @@ override CPPFLAGS := \
     -nostdinc \
     -I src \
     -I include \
+    -I include/ext4 \
+    -I include/fatfs \
     -I limine-protocol/include \
     -isystem freestanding-c-hdrs/include \
     $(CPPFLAGS) \

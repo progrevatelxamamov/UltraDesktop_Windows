@@ -27,8 +27,14 @@
 #include <services/hal_apic.h>
 #include <services/irqservice.h>
 #include <scheduler/scheduler.h>
+#include <process/process.h>
+#include <syscall/syscall.h>
+#include <drm/drm.h>
+#include <drv/nvidia.h>
 #include <services/irqservice.h>
 #include <services/diskservice.h>
+#include <fs/vfs.h>
+#include <services/bootcmd.h>
 #include <services/inoutservice.h>
 #include <services/inoutservice.h>
 #include <services/netservice.h>
@@ -80,6 +86,19 @@ static volatile struct limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST_ID,
     .revision = 0
 };
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_cmdline_request cmdline_request = {
+    .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID,
+    .revision = 0
+};
+
+struct limine_framebuffer *boot_framebuffer(void) {
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1)
+        return NULL;
+    return framebuffer_request.response->framebuffers[0];
+}
 
 // Finally, define the start and end markers for the Limine requests.
 // These can also be moved anywhere, to any .c file, as seen fit.
@@ -441,6 +460,8 @@ void kmain(void) {
 
     klog_loginfo("Scheduler starting...\n\r");
     sched_init();
+    process_init();
+    syscall_init();
     irqservice_set_tick_callback(sched_tick);
     klog_loginfo("Scheduler successfully started!\n\r");
 
@@ -497,7 +518,13 @@ void kmain(void) {
     register_driver(&g_ahci_driver);
     register_driver(&g_nvme_driver);
     rtl8168_driver_register();
+    nvidia_driver_register();
     klog_loginfo("Drivers successfully registered!\n\r");
+
+    /* GSP поднимается в отдельном потоке: прошивки читаются с ESP, FWSEC и
+       загрузка GSP могут занять секунды, экран трогать нельзя. */
+    if (nvidia_card_count() > 0)
+        sched_spawn(nvidia_gsp_autoboot_thread, NULL, 0);
 
     klog_loginfo("Inoutserivce starting...\n\r");
     inout_init();
@@ -527,6 +554,18 @@ void kmain(void) {
     klog_loginfo("Drivers init starting...\n\r");
     drvm_init();
     klog_loginfo("Drivers init successfully started!\n\r");
+
+    if (cmdline_request.response && cmdline_request.response->cmdline)
+        klog_loginfo("Kernel cmdline: %s\n\r", cmdline_request.response->cmdline);
+    bootcmd_parse(cmdline_request.response ? cmdline_request.response->cmdline : NULL);
+    bootcmd_resolve();
+
+    klog_loginfo("VFS starting...\n\r");
+    vfs_init();
+    klog_loginfo("VFS successfully started!\n\r");
+
+    drm_init();
+    drm_register_simplefb();
 
     klog_loginfo("System is booted!\n\r");
 

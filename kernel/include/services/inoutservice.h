@@ -155,6 +155,8 @@ void inout_push_event(inout_device_t *dev, uint16_t type, uint16_t code, int32_t
 /* Чтение событий из центрального кольцевого буфера */
 bool inout_pop_event(inout_event_t *out_ev);
 
+inout_device_t *inout_device_list(void);
+
 /* Подписка на поток событий в реальном времени */
 int inout_register_handler(inout_event_handler_t handler, void *user_data);
 

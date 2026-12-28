@@ -5,6 +5,10 @@
 #include <klog.h>
 #include <cpu/timers/pit.h>
 #include <services/irqservice.h>
+#include <process/process.h>
+#include <mm/vmm.h>
+#include <cpu/msr.h>
+#include <cpu/gdt.h>
 #include <stb.h>
 
 extern void kernel_thread_entry_trampoline(void);
@@ -14,6 +18,31 @@ static uint64_t g_next_tid = 1;
 
 thread_t *g_current_thread = NULL;
 uint64_t  g_switch_rsp     = 0;
+uint64_t  g_syscall_rsp_current = 0;
+
+static uint64_t g_kernel_cr3 = 0;
+static uint8_t  g_boot_syscall_stack[16384] __attribute__((aligned(16)));
+
+static void sched_apply_thread_context(thread_t *t)
+{
+    uint64_t kstack_top;
+    if (t && t->kstack)
+        kstack_top = (uint64_t)t->kstack + t->kstack_size;
+    else
+        kstack_top = (uint64_t)(g_boot_syscall_stack + sizeof(g_boot_syscall_stack));
+    gdt_set_rsp0(kstack_top);
+    g_syscall_rsp_current = kstack_top;
+    if (!t)
+        return;
+    uint64_t cr3 = g_kernel_cr3;
+    if (t->process)
+        cr3 = t->process->pml4_phys;
+    if (cr3 && read_cr3() != cr3)
+        write_cr3(cr3);
+    wrmsr(MSR_FS_BASE, t->fs_base);
+    if (t->process)
+        wrmsr(MSR_GS_BASE, t->gs_base);
+}
 
 static thread_t *g_ready_head = NULL;
 static thread_t *g_ready_tail = NULL;
@@ -89,6 +118,10 @@ void sched_init(void) {
     g_next_tid = 1;
     g_current_thread = NULL;
     g_switch_rsp     = 0;
+    g_kernel_cr3 = read_cr3();
+    g_syscall_rsp_current =
+        (uint64_t)(g_boot_syscall_stack + sizeof(g_boot_syscall_stack));
+    gdt_set_rsp0(g_syscall_rsp_current);
     g_ready_head = g_ready_tail = NULL;
     g_sleep_head = NULL;
     g_tick_count = 0;
@@ -167,6 +200,7 @@ void sched_tick(struct interrupt_frame *frame) {
         cur->saved_rsp = (uint64_t)frame;
         xarray_set(&g_threads, cur->tid, cur);
         g_current_thread = cur;
+        sched_apply_thread_context(cur);
     } else {
         cur->frame = frame;
         cur->saved_rsp = (uint64_t)frame;
@@ -174,6 +208,13 @@ void sched_tick(struct interrupt_frame *frame) {
 
     /* Разбудить спящих */
     sleep_wake_expired(sched_get_time_ns());
+
+    if (cur->process && !cur->process_detached &&
+        cur->state == THREAD_STATE_DEAD) {
+        process_on_thread_exit(cur);
+        cur->process_detached = true;
+    }
+    process_reap_zombies();
 
     /* Если текущий умер — переключаемся на готового, не тратя slice */
     if (cur->state == THREAD_STATE_DEAD) {
@@ -183,6 +224,7 @@ void sched_tick(struct interrupt_frame *frame) {
             next->time_slice = DEFAULT_TIME_SLICE;
             g_current_thread = next;
             g_switch_rsp = next->saved_rsp;
+            sched_apply_thread_context(next);
         }
         return;
     }
@@ -201,6 +243,7 @@ void sched_tick(struct interrupt_frame *frame) {
             next->time_slice = DEFAULT_TIME_SLICE;
             g_current_thread = next;
             g_switch_rsp = next->saved_rsp;
+            sched_apply_thread_context(next);
         } else {
             /* Больше некому — продлеваем slice */
             cur->time_slice = DEFAULT_TIME_SLICE;
@@ -220,8 +263,11 @@ void sched_sleep_ms(uint64_t ms) {
     cur->state = THREAD_STATE_SLEEPING;
     sleep_push(cur);
 
-    /* Ждём, пока тик нас не разбудит и не переключит */
-    for (;;) __asm__ volatile("hlt");
+    while (cur->state == THREAD_STATE_SLEEPING) {
+        __asm__ volatile("sti");
+        __asm__ volatile("hlt");
+        __asm__ volatile("cli");
+    }
 }
 
 void sched_yield(void) {
@@ -248,3 +294,66 @@ thread_t *sched_get_by_tid(uint64_t tid) {
 }
 
 size_t sched_get_thread_count(void) { return xarray_count(&g_threads); }
+
+uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rsp,
+                          uint64_t fs_base) {
+    if (!proc || !entry)
+        return 0;
+
+    thread_t *t = (thread_t *)malloc(sizeof(thread_t));
+    if (!t) return 0;
+    memset(t, 0, sizeof(*t));
+
+    t->kstack = malloc(KSTACK_SIZE);
+    if (!t->kstack) { free(t); return 0; }
+    t->kstack_size = KSTACK_SIZE;
+    t->owns_kstack = true;
+
+    t->tid = g_next_tid++;
+    t->state = THREAD_STATE_READY;
+    t->time_slice = DEFAULT_TIME_SLICE;
+    t->priority = 0;
+    t->is_kernel_thread = false;
+    t->is_userspace = true;
+    t->process = proc;
+    t->fs_base = fs_base;
+    t->gs_base = 0;
+
+    uint64_t kstack_top = (uint64_t)t->kstack + KSTACK_SIZE;
+    struct interrupt_frame *f =
+        (struct interrupt_frame *)(kstack_top - sizeof(struct interrupt_frame));
+
+    memset(f, 0, sizeof(*f));
+    f->rip    = entry;
+    f->cs     = 0x1B;
+    f->rflags = 0x202;
+    f->rsp    = user_rsp;
+    f->ss     = 0x23;
+
+    t->frame     = f;
+    t->saved_rsp = (uint64_t)f;
+
+    proc->thread_count++;
+
+    xarray_set(&g_threads, t->tid, t);
+    ready_push(t);
+
+    return t->tid;
+}
+
+void sched_terminate_current(void) {
+    thread_t *cur = g_current_thread;
+    if (cur)
+        cur->state = THREAD_STATE_DEAD;
+
+    thread_t *next = ready_pop();
+    if (next && next != cur) {
+        next->state = THREAD_STATE_RUNNING;
+        next->time_slice = DEFAULT_TIME_SLICE;
+        g_current_thread = next;
+        g_switch_rsp = next->saved_rsp;
+        sched_apply_thread_context(next);
+    }
+
+    for (;;) __asm__ volatile("hlt");
+}

@@ -344,3 +344,6 @@ bool inout_is_key_pressed(uint16_t keycode) {
     uint64_t bit = 1ULL << (keycode % 64);
     return (s_key_bitmap[word] & bit) != 0;
 }
+inout_device_t *inout_device_list(void) {
+    return s_dev_list;
+}
