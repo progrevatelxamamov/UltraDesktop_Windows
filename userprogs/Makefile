@@ -16,7 +16,7 @@ LDLIBS  ?= -lrt
 
 OUTDIR  := ../osdata/bin
 
-PROGS := hello udsh cat ls date env shmtest socktest
+PROGS := hello udsh cat ls date env shmtest socktest sigtest unixtest
 
 .PHONY: all clean smoke
 all: $(addprefix $(OUTDIR)/,$(PROGS))
@@ -38,3 +38,5 @@ smoke: all
 	printf 'echo hi-from-udsh\nexit\n' | $(OUTDIR)/udsh
 	$(OUTDIR)/shmtest
 	$(OUTDIR)/socktest
+	$(OUTDIR)/sigtest
+	$(OUTDIR)/unixtest

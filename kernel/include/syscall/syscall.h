@@ -27,6 +27,106 @@ struct syscall_regs {
     uint64_t user_rip;
 };
 
+
+/* --- уровень lx: сигналы, таймеры, *at, io_uring, разное --- */
+#define SYS_rt_sigaction    13
+#define SYS_rt_sigprocmask  14
+#define SYS_rt_sigreturn    15
+#define SYS_mremap          25
+#define SYS_mincore         27
+#define SYS_madvise         28
+#define SYS_getitimer       36
+#define SYS_alarm           37
+#define SYS_setitimer       38
+#define SYS_sendfile        40
+#define SYS_flock           73
+#define SYS_fsync           74
+#define SYS_fdatasync       75
+#define SYS_ptrace          101
+#define SYS_rt_sigpending   127
+#define SYS_rt_sigtimedwait 128
+#define SYS_rt_sigqueueinfo 129
+#define SYS_rt_sigsuspend   130
+#define SYS_sigaltstack     131
+#define SYS_personality     135
+#define SYS_statfs          137
+#define SYS_fstatfs         138
+#define SYS_mlock           149
+#define SYS_munlock         150
+#define SYS_mlockall        151
+#define SYS_munlockall      152
+#define SYS_pivot_root      155
+#define SYS_prctl           157
+#define SYS_chroot          161
+#define SYS_mount           165
+#define SYS_umount2         166
+#define SYS_tkill           200
+#define SYS_sched_setaffinity 203
+#define SYS_sched_getaffinity 204
+#define SYS_io_setup        206
+#define SYS_io_destroy      207
+#define SYS_io_getevents    208
+#define SYS_io_submit       209
+#define SYS_io_cancel       210
+#define SYS_timer_create    222
+#define SYS_timer_gettime   224
+#define SYS_timer_getoverrun 225
+#define SYS_timer_settime   223
+#define SYS_timer_delete    226
+#define SYS_clock_nanosleep 230
+#define SYS_tgkill          234
+#define SYS_waitid          247
+#define SYS_inotify_add_watch 254
+#define SYS_inotify_rm_watch  255
+#define SYS_mkdirat         258
+#define SYS_mknodat         259
+#define SYS_fchownat        260
+#define SYS_futimesat       261
+#define SYS_unlinkat        263
+#define SYS_renameat        264
+#define SYS_linkat          265
+#define SYS_symlinkat       266
+#define SYS_readlinkat      267
+#define SYS_fchmodat        268
+#define SYS_faccessat       269
+#define SYS_unshare         272
+#define SYS_get_robust_list 274
+#define SYS_splice          275
+#define SYS_tee             276
+#define SYS_vmsplice        278
+#define SYS_utimensat       280
+#define SYS_signalfd        282
+#define SYS_timerfd_create  283
+#define SYS_eventfd         284
+#define SYS_fallocate       285
+#define SYS_timerfd_settime 286
+#define SYS_timerfd_gettime 287
+#define SYS_signalfd4       289
+#define SYS_eventfd2        290
+#define SYS_dup3            292
+#define SYS_inotify_init    253
+#define SYS_inotify_init1   294
+#define SYS_recvmmsg        299
+#define SYS_syncfs          306
+#define SYS_sendmmsg        307
+#define SYS_setns           308
+#define SYS_get_mempolicy   239
+#define SYS_mbind           240
+#define SYS_mlock2          325
+#define SYS_getcpu          309
+#define SYS_renameat2       316
+#define SYS_seccomp         317
+#define SYS_copy_file_range 326
+#define SYS_statx           332
+#define SYS_rseq            334
+#define SYS_pidfd_send_signal 424
+#define SYS_io_uring_setup  425
+#define SYS_io_uring_enter  426
+#define SYS_io_uring_register 427
+#define SYS_pidfd_open      434
+#define SYS_epoll_pwait2    441
+#define SYS_futex_waitv     449
+
 /* Номера - Linux x86-64 ABI: glibc и стандартные программы ходят сюда. */
 #define SYS_read            0
 #define SYS_write           1
@@ -227,5 +327,189 @@ int64_t pipe_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count,
 int64_t pipe_write_ofd(struct open_file_desc *ofd, const void *buf,
                        uint64_t count, bool nonblock);
 void sock_set_nonblock(struct open_file_desc *ofd, bool on);
+
+
+/* Сигналы (sys_signals.c). */
+int64_t sys_rt_sigaction(struct process *p, uint64_t signum, uint64_t act,
+                         uint64_t oact, uint64_t sigsetsize);
+int64_t sys_rt_sigprocmask(struct process *p, thread_t *cur, uint64_t how,
+                           uint64_t set_addr, uint64_t oset_addr,
+                           uint64_t sigsetsize);
+int64_t sys_rt_sigreturn(struct process *p, thread_t *cur,
+                         struct syscall_regs *regs);
+int64_t sys_rt_sigpending(struct process *p, thread_t *cur, uint64_t set_addr,
+                          uint64_t sigsetsize);
+int64_t sys_rt_sigsuspend(struct process *p, thread_t *cur, uint64_t mask_addr,
+                          uint64_t sigsetsize);
+int64_t sys_rt_sigtimedwait(struct process *p, thread_t *cur, uint64_t set_addr,
+                            uint64_t info_addr, uint64_t timeout_addr,
+                            uint64_t sigsetsize);
+int64_t sys_rt_sigqueueinfo(struct process *p, uint64_t pid, uint64_t signo,
+                            uint64_t info_addr);
+int64_t sys_kill_pid(struct process *p, thread_t *cur, uint64_t pid,
+                     uint64_t signo, int si_code, uint64_t si_value);
+int64_t sys_sigaltstack(struct process *p, uint64_t ss_addr, uint64_t oss_addr);
+int signal_pending_unblocked(thread_t *cur);
+int signal_interruptible(thread_t *cur);
+void signal_deliver_syscall_exit(struct process *p, thread_t *cur,
+                                 struct syscall_regs *regs, int64_t ret);
+void signal_send_to_process(struct process *target, int signo, int si_code,
+                            uint64_t si_value, uint32_t sender_uid,
+                            uint32_t sender_pid);
+int signal_default_action(int signo); /* 0 ignore, 1 term, 2 stop, 3 cont, 4 core */
+bool signal_is_fatal_default(struct process *p, int signo);
+void signal_terminate_process(struct process *p, thread_t *self, int signo);
+void signal_reset_on_exec(struct process *p);
+void signal_timers_tick(thread_t *cur);
+/* AF_UNIX (sys_unixsock.c). */
+int64_t sys_unix_socket(struct process *p, uint64_t type, uint64_t flags);
+int64_t sys_unix_bind(struct process *p, uint64_t fd, uint64_t addr,
+                      uint64_t len);
+int64_t sys_unix_connect(struct process *p, uint64_t fd, uint64_t addr,
+                         uint64_t len);
+int64_t sys_unix_listen(struct process *p, uint64_t fd, uint64_t backlog);
+int64_t sys_unix_accept(struct process *p, uint64_t fd, uint64_t addr,
+                        uint64_t len_addr, uint64_t flags);
+int64_t sys_unix_sendto(struct process *p, uint64_t fd, uint64_t buf,
+                        uint64_t len, uint64_t flags, uint64_t addr,
+                        uint64_t addrlen);
+int64_t sys_unix_recvfrom(struct process *p, uint64_t fd, uint64_t buf,
+                          uint64_t len, uint64_t flags, uint64_t addr,
+                          uint64_t addrlen_addr);
+int64_t sys_unix_socketpair(struct process *p, uint64_t type, uint64_t sv);
+int64_t unix_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+int64_t unix_write_ofd(struct open_file_desc *ofd, const void *buf,
+                       uint64_t count);
+short unix_poll_ofd(struct open_file_desc *ofd, short want);
+/* Прочее lx (sys_extra.c). */
+int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
+                      uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6);
+int64_t sys_timerfd_create(struct process *p, uint64_t clockid, uint64_t flags);
+int64_t sys_timerfd_settime(struct process *p, uint64_t fd, uint64_t flags,
+                            uint64_t new_addr, uint64_t old_addr);
+int64_t sys_timerfd_gettime(struct process *p, uint64_t fd, uint64_t buf);
+int64_t sys_eventfd2(struct process *p, uint64_t initval, uint64_t flags);
+int64_t sys_signalfd4(struct process *p, uint64_t fd, uint64_t mask_addr,
+                      uint64_t sizemask, uint64_t flags);
+int64_t sys_inotify_init1(struct process *p, uint64_t flags);
+int64_t sys_inotify_add_watch(struct process *p, uint64_t fd, uint64_t path_addr,
+                              uint64_t mask);
+int64_t sys_inotify_rm_watch(struct process *p, uint64_t fd, uint64_t wd);
+void inotify_notify_path(const char *abspath, uint32_t mask);
+int64_t timerfd_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+int64_t eventfd_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+int64_t eventfd_write_ofd(struct open_file_desc *ofd, const void *buf,
+                          uint64_t count);
+int64_t signalfd_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+int64_t inotify_read_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+short timerfd_poll_ofd(struct open_file_desc *ofd);
+short eventfd_poll_ofd(struct open_file_desc *ofd);
+short signalfd_poll_ofd(struct open_file_desc *ofd);
+short inotify_poll_ofd(struct open_file_desc *ofd);
+int64_t sys_pidfd_open(struct process *p, uint64_t pid, uint64_t flags);
+int64_t sys_pidfd_send_signal(struct process *p, uint64_t fd, uint64_t signo,
+                              uint64_t info_addr, uint64_t flags);
+short pidfd_poll_ofd(struct open_file_desc *ofd);
+int64_t sys_sendfile(struct process *p, uint64_t out_fd, uint64_t in_fd,
+                     uint64_t offset_addr, uint64_t count);
+int64_t sys_splice(struct process *p, uint64_t fd_in, uint64_t off_in_addr,
+                   uint64_t fd_out, uint64_t off_out_addr, uint64_t len,
+                   uint64_t flags);
+int64_t sys_tee(struct process *p, uint64_t fd_in, uint64_t fd_out,
+                uint64_t len, uint64_t flags);
+int64_t sys_vmsplice(struct process *p, uint64_t fd, uint64_t iov_addr,
+                     uint64_t nr_segs, uint64_t flags);
+int64_t sys_copy_file_range(struct process *p, uint64_t fd_in,
+                            uint64_t off_in_addr, uint64_t fd_out,
+                            uint64_t off_out_addr, uint64_t len,
+                            uint64_t flags);
+int64_t sys_fallocate(struct process *p, uint64_t fd, uint64_t mode,
+                      uint64_t off, uint64_t len);
+int64_t sys_statfs_common(struct process *p, uint64_t path_addr, uint64_t buf,
+                          int which_fd, uint64_t fd);
+int64_t sys_posix_timer(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
+                        uint64_t a3, uint64_t a4);
+int64_t sys_itimer(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
+                   uint64_t a3);
+int64_t sys_prctl(struct process *p, thread_t *cur, uint64_t option,
+                  uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t sys_ptrace(struct process *p, thread_t *cur, uint64_t request,
+                   uint64_t pid, uint64_t addr, uint64_t data);
+int64_t seccomp_check(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
+                      uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6);
+int64_t sys_seccomp(struct process *p, uint64_t operation, uint64_t flags,
+                    uint64_t args_addr);
+int64_t sys_mount_family(struct process *p, uint64_t nr, uint64_t a1,
+                         uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t sys_futex_waitv(struct process *p, thread_t *cur, uint64_t waiters_addr,
+                        uint64_t nr_futexes, uint64_t flags,
+                        uint64_t timeout_addr, uint64_t clockid);
+int64_t sys_epoll_pwait2(struct process *p, uint64_t epfd, uint64_t events,
+                         uint64_t maxevents, uint64_t timeout_addr,
+                         uint64_t sigmask);
+/* io_uring + AIO (sys_iouring.c). */
+int64_t sys_io_uring_setup(struct process *p, uint64_t entries, uint64_t params_addr);
+int64_t sys_io_uring_enter(struct process *p, uint64_t fd, uint64_t to_submit,
+                           uint64_t min_complete, uint64_t flags,
+                           uint64_t sig_addr);
+int64_t sys_io_uring_register(struct process *p, uint64_t fd, uint64_t opcode,
+                              uint64_t arg_addr, uint64_t nr_args);
+int64_t sys_io_setup(struct process *p, uint64_t nr_events, uint64_t ctx_addr);
+int64_t sys_io_destroy(struct process *p, uint64_t ctx_addr);
+int64_t sys_io_submit(struct process *p, uint64_t ctx_addr, uint64_t nr,
+                      uint64_t iocb_addr);
+int64_t sys_io_getevents(struct process *p, uint64_t ctx_addr, uint64_t min_nr,
+                         uint64_t nr, uint64_t events_addr, uint64_t timeout_addr);
+int64_t sys_io_cancel(struct process *p, uint64_t ctx_addr, uint64_t iocb_addr,
+                      uint64_t event_addr);
+short iouring_poll_ofd(struct open_file_desc *ofd);
+extern void extra_ofd_release_impl(int kind, void *obj);
+int64_t unix_sendto_buf(struct process *p, struct open_file_desc *ofd,
+                        const void *kbuf, uint64_t len, uint64_t addr,
+                        uint64_t addrlen);
+int64_t unix_recv_buf(struct process *p, struct open_file_desc *ofd, void *kbuf,
+                      uint64_t len, uint64_t flags, char from_out[108]);
+int64_t sys_unix_shutdown(struct process *p, uint64_t fd, uint64_t how);
+int64_t sys_unix_getsockname(struct process *p, uint64_t fd, uint64_t addr_addr,
+                             uint64_t len_addr, bool peer);
+
+/* уровень lx, часть 2 (sys_extra.c). */
+int64_t sys_mincore(struct process *p, uint64_t addr, uint64_t len,
+                    uint64_t vec_addr);
+int64_t sys_flock(struct process *p, uint64_t fd, uint64_t op);
+int64_t sys_statx(struct process *p, uint64_t dirfd, uint64_t path_addr,
+                  uint64_t flags, uint64_t mask, uint64_t buf_addr);
+int64_t ofd_read_kernel(struct process *p, struct open_file_desc *ofd,
+                        void *kbuf, uint64_t count, int64_t pos_override);
+int64_t ofd_write_kernel(struct process *p, struct open_file_desc *ofd,
+                         const void *kbuf, uint64_t count, int64_t pos_override);
+int64_t pipe_peek_ofd(struct open_file_desc *ofd, void *buf, uint64_t count);
+int64_t sys_clock_nanosleep(struct process *p, uint64_t clockid, uint64_t flags,
+                            uint64_t req_addr, uint64_t rem_addr);
+int64_t sys_unshare(struct process *p, uint64_t flags);
+int64_t sys_setns(struct process *p, uint64_t fd, uint64_t nstype);
+int64_t sys_sched_affinity(struct process *p, thread_t *cur, uint64_t nr,
+                           uint64_t pid, uint64_t size, uint64_t mask_addr);
+int64_t sys_getcpu(struct process *p, uint64_t cpu_addr, uint64_t node_addr,
+                   uint64_t tcache_addr);
+int64_t sys_rseq(struct process *p, thread_t *cur, uint64_t addr, uint64_t len,
+                 uint64_t flags, uint64_t sig);
+int64_t sys_set_robust_list(struct process *p, thread_t *cur, uint64_t head,
+                            uint64_t len);
+int64_t sys_get_robust_list(struct process *p, thread_t *cur, uint64_t pid,
+                            uint64_t head_addr, uint64_t len_addr);
+int64_t sys_personality(struct process *p, uint64_t value);
+int64_t sys_mlock_family(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
+                         uint64_t a3);
+int64_t sys_get_mempolicy(struct process *p, uint64_t mode_addr,
+                          uint64_t nodemask_addr, uint64_t maxnode,
+                          uint64_t node, uint64_t flags);
+void ptrace_syscall_stop_hook(struct process *p, thread_t *cur,
+                              struct syscall_regs *regs, bool entry,
+                              int64_t ret);
+void extra_timers_tick(thread_t *cur);
+int64_t sys_mmap_iouring(struct process *p, struct open_file_desc *ofd,
+                         uint64_t addr, uint64_t len, uint64_t prot,
+                         uint64_t flags, uint64_t offset);
 
 #endif

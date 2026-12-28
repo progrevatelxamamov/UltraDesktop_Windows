@@ -213,6 +213,17 @@ void sched_tick(struct interrupt_frame *frame) {
     /* Разбудить спящих */
     sleep_wake_expired(sched_get_time_ns());
 
+    /* Сигналы: доставка в прерванный user-контекст (sys_signals.c).
+       Вызываем раньше переключений: фатальный сигнал ставит cur в DEAD,
+       доставка обработчика переписывает frame - оба увидит код ниже. */
+    if (cur->process)
+        signal_tick_hook(cur, frame); /* внутри: expires + cs==user */
+
+    /* Остановленный процесс (SIGTSTP и т.п.): поток не должен бежать. */
+    if (cur->process && cur->process->stopped &&
+        cur->state == THREAD_STATE_RUNNING)
+        cur->state = THREAD_STATE_BLOCKED;
+
     if (cur->process && !cur->process_detached &&
         cur->state == THREAD_STATE_DEAD) {
         process_on_thread_exit(cur);
@@ -313,6 +324,20 @@ void sched_wake_thread(thread_t *t) {
         return;
     t->state = THREAD_STATE_READY;
     ready_push(t);
+}
+
+void sched_wake_process_threads(struct process *p)
+{
+    if (!p)
+        return;
+    thread_t *cur = g_current_thread;
+    for (uint64_t tid = 1; tid < g_next_tid; tid++) {
+        thread_t *t = (thread_t *)xarray_get(&g_threads, tid);
+        if (!t || t == cur || t->process != p)
+            continue;
+        if (t->state == THREAD_STATE_BLOCKED)
+            sched_wake_thread(t);
+    }
 }
 
 /* Как sched_block_current, но с дедлайном futex WAIT: возвращает true,

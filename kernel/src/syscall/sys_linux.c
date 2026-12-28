@@ -158,6 +158,8 @@ int64_t sys_socket(struct process *p, uint64_t domain, uint64_t type,
     bool cloexec = (type & SOCK_CLOEXEC_FLAG) != 0;
     int s;
     struct open_file_desc *ofd;
+    if (domain == 1 /* AF_UNIX */)
+        return sys_unix_socket(p, type, type);
     if (domain == 10) /* AF_INET6: LWIP_IPV6=0 */
         return -EAFNOSUPPORT;
     if (domain != 2) /* только AF_INET пока */
@@ -239,6 +241,7 @@ static int copy_sockaddr_to_user(struct process *p, uint64_t addr,
 
 int64_t sys_bind(struct process *p, uint64_t fd, uint64_t addr, uint64_t len)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_bind(p, fd, addr, len); }
     struct open_file_desc *ofd;
     char kbuf[128];
     uint32_t klen = 0;
@@ -255,6 +258,7 @@ int64_t sys_bind(struct process *p, uint64_t fd, uint64_t addr, uint64_t len)
 
 int64_t sys_listen_sock(struct process *p, uint64_t fd, uint64_t backlog)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_listen(p, fd, backlog); }
     struct open_file_desc *ofd;
     int r = sock_get(p, fd, &ofd);
     if (r != 0)
@@ -267,6 +271,7 @@ int64_t sys_listen_sock(struct process *p, uint64_t fd, uint64_t backlog)
 int64_t sys_connect(struct process *p, uint64_t fd, uint64_t addr,
                     uint64_t len)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_connect(p, fd, addr, len); }
     struct open_file_desc *ofd;
     char kbuf[128];
     uint32_t klen = 0;
@@ -284,6 +289,7 @@ int64_t sys_connect(struct process *p, uint64_t fd, uint64_t addr,
 int64_t sys_accept_sock(struct process *p, uint64_t fd, uint64_t addr,
                         uint64_t len_addr, uint64_t flags)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_accept(p, fd, addr, len_addr, flags); }
     struct open_file_desc *ofd;
     char kbuf[128];
     socklen_t klen = sizeof(kbuf);
@@ -326,6 +332,7 @@ int64_t sys_accept_sock(struct process *p, uint64_t fd, uint64_t addr,
 int64_t sys_getsockname(struct process *p, uint64_t fd, uint64_t addr,
                         uint64_t len_addr, bool peer)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_getsockname(p, fd, addr, len_addr, peer); }
     struct open_file_desc *ofd;
     char kbuf[128];
     socklen_t klen = sizeof(kbuf);
@@ -346,6 +353,7 @@ int64_t sys_getsockname(struct process *p, uint64_t fd, uint64_t addr,
 
 int64_t sys_shutdown_sock(struct process *p, uint64_t fd, uint64_t how)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_shutdown(p, fd, how); }
     struct open_file_desc *ofd;
     int r = sock_get(p, fd, &ofd);
     if (r != 0)
@@ -358,6 +366,7 @@ int64_t sys_shutdown_sock(struct process *p, uint64_t fd, uint64_t how)
 int64_t sys_setsockopt(struct process *p, uint64_t fd, uint64_t level,
                        uint64_t optname, uint64_t optval, uint64_t optlen)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) { (void)level; (void)optname; (void)optval; (void)optlen; return 0; } }
     struct open_file_desc *ofd;
     char kbuf[128];
     uint64_t take = optlen > sizeof(kbuf) ? sizeof(kbuf) : optlen;
@@ -379,6 +388,7 @@ int64_t sys_getsockopt(struct process *p, uint64_t fd, uint64_t level,
                        uint64_t optname, uint64_t optval,
                        uint64_t optlen_addr)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) { (void)level; (void)optname; (void)optval; (void)optlen_addr; return 0; } }
     struct open_file_desc *ofd;
     char kbuf[128];
     uint32_t user_max = sizeof(kbuf);
@@ -413,6 +423,7 @@ int64_t sys_getsockopt(struct process *p, uint64_t fd, uint64_t level,
 int64_t sys_sendto(struct process *p, uint64_t fd, uint64_t buf, uint64_t len,
                    uint64_t flags, uint64_t addr, uint64_t addrlen)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_sendto(p, fd, buf, len, flags, addr, addrlen); }
     struct open_file_desc *ofd;
     char kbuf[128];
     uint32_t klen = 0;
@@ -439,6 +450,7 @@ int64_t sys_recvfrom(struct process *p, uint64_t fd, uint64_t buf,
                      uint64_t len, uint64_t flags, uint64_t addr,
                      uint64_t addrlen_addr)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return sys_unix_recvfrom(p, fd, buf, len, flags, addr, addrlen_addr); }
     struct open_file_desc *ofd;
     char kbuf[128];
     socklen_t klen = sizeof(kbuf);
@@ -481,9 +493,15 @@ struct linux_iovec {
     uint64_t iov_len;
 };
 
+static int64_t unix_sendmsg_impl(struct process *p, struct open_file_desc *ofd,
+                                 uint64_t msg, uint64_t flags);
+static int64_t unix_recvmsg_impl(struct process *p, struct open_file_desc *ofd,
+                                 uint64_t msg, uint64_t flags);
+
 int64_t sys_sendmsg(struct process *p, uint64_t fd, uint64_t msg,
                     uint64_t flags)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return unix_sendmsg_impl(p, ufd, msg, flags); }
     struct open_file_desc *ofd;
     struct linux_msghdr mh;
     char kbuf[128];
@@ -535,6 +553,7 @@ int64_t sys_sendmsg(struct process *p, uint64_t fd, uint64_t msg,
 int64_t sys_recvmsg(struct process *p, uint64_t fd, uint64_t msg,
                     uint64_t flags)
 {
+    { struct open_file_desc *ufd = process_fd_get(p, (int)fd); if (ufd && ufd->kind == OFD_KIND_UNXSOCK) return unix_recvmsg_impl(p, ufd, msg, flags); }
     struct open_file_desc *ofd;
     struct linux_msghdr mh;
     char kbuf[128];
@@ -598,12 +617,110 @@ int64_t sys_recvmsg(struct process *p, uint64_t fd, uint64_t msg,
 int64_t sys_socketpair(struct process *p, uint64_t domain, uint64_t type,
                        uint64_t protocol, uint64_t sv)
 {
-    (void)p;
-    (void)domain;
-    (void)type;
     (void)protocol;
-    (void)sv;
-    return -EAFNOSUPPORT; /* AF_UNIX в lwIP не включён */
+    if (domain != 1 /* AF_UNIX */)
+        return -EAFNOSUPPORT;
+    return sys_unix_socketpair(p, type, sv);
+}
+
+
+static int64_t unix_sendmsg_impl(struct process *p, struct open_file_desc *ofd,
+                                 uint64_t msg, uint64_t flags)
+{
+    struct linux_msghdr mh;
+    uint64_t total = 0;
+    uint8_t *buf;
+    uint64_t off = 0;
+    int64_t r;
+    (void)flags;
+    if (sys_copy_from_user(p, &mh, (const void *)(uintptr_t)msg, sizeof(mh)) != 0)
+        return -EFAULT;
+    if (mh.msg_iovlen > 1024)
+        return -EINVAL;
+    for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+        struct linux_iovec iov;
+        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0)
+            return -EFAULT;
+        total += iov.iov_len;
+    }
+    if (total > (64ull << 20))
+        return -EINVAL;
+    buf = (uint8_t *)malloc(total ? total : 1);
+    if (!buf)
+        return -ENOMEM;
+    for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+        struct linux_iovec iov;
+        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0) {
+            free(buf);
+            return -EFAULT;
+        }
+        if (iov.iov_len &&
+            sys_copy_from_user(p, buf + off, (const void *)(uintptr_t)iov.iov_base, iov.iov_len) != 0) {
+            free(buf);
+            return -EFAULT;
+        }
+        off += iov.iov_len;
+    }
+    r = unix_sendto_buf(p, ofd, buf, total, mh.msg_name, mh.msg_namelen);
+    free(buf);
+    return r;
+}
+
+static int64_t unix_recvmsg_impl(struct process *p, struct open_file_desc *ofd,
+                                 uint64_t msg, uint64_t flags)
+{
+    struct linux_msghdr mh;
+    uint64_t total = 0;
+    uint8_t *buf;
+    int64_t n;
+    uint64_t done = 0;
+    char from[108];
+    from[0] = 0;
+    if (sys_copy_from_user(p, &mh, (const void *)(uintptr_t)msg, sizeof(mh)) != 0)
+        return -EFAULT;
+    if (mh.msg_iovlen > 1024)
+        return -EINVAL;
+    for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+        struct linux_iovec iov;
+        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0)
+            return -EFAULT;
+        total += iov.iov_len;
+    }
+    if (total > (64ull << 20))
+        return -EINVAL;
+    buf = (uint8_t *)malloc(total ? total : 1);
+    if (!buf)
+        return -ENOMEM;
+    n = unix_recv_buf(p, ofd, buf, total, flags, from);
+    if (n < 0) {
+        free(buf);
+        return n;
+    }
+    for (uint64_t i = 0; i < mh.msg_iovlen && done < (uint64_t)n; i++) {
+        struct linux_iovec iov;
+        uint64_t chunk;
+        if (sys_copy_from_user(p, &iov, (const void *)(uintptr_t)(mh.msg_iov + i * sizeof(iov)), sizeof(iov)) != 0) {
+            free(buf);
+            return -EFAULT;
+        }
+        chunk = iov.iov_len < (uint64_t)n - done ? iov.iov_len : (uint64_t)n - done;
+        if (chunk &&
+            sys_copy_to_user(p, (void *)(uintptr_t)iov.iov_base, buf + done, chunk) != 0) {
+            free(buf);
+            return -EFAULT;
+        }
+        done += chunk;
+    }
+    free(buf);
+    /* msg_flags/msg_namelen: имя отправителя в recvmsg не заполняем (v1). */
+    {
+        uint64_t foff = offsetof(struct linux_msghdr, msg_flags);
+        uint32_t zero32 = 0;
+        sys_copy_to_user(p, (void *)(uintptr_t)(msg + foff), &zero32, 4);
+        sys_copy_to_user(p, (void *)(uintptr_t)(msg + foff + 4), &zero32, 4);
+    }
+    (void)from;
+    return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -846,6 +963,20 @@ static short fd_poll_raw(struct process *p, int fd, short want, bool *bad)
         }
         return rev;
     }
+    case OFD_KIND_TIMERFD:
+        return timerfd_poll_ofd(ofd);
+    case OFD_KIND_EVENTFD:
+        return eventfd_poll_ofd(ofd);
+    case OFD_KIND_SIGNALFD:
+        return signalfd_poll_ofd(ofd);
+    case OFD_KIND_INOTIFY:
+        return inotify_poll_ofd(ofd);
+    case OFD_KIND_PIDFD:
+        return pidfd_poll_ofd(ofd);
+    case OFD_KIND_IORING:
+        return iouring_poll_ofd(ofd);
+    case OFD_KIND_UNXSOCK:
+        return unix_poll_ofd(ofd, want);
     case OFD_KIND_SOCKET: {
         struct pollfd pf;
         int r;
@@ -902,8 +1033,11 @@ int64_t sys_poll(struct process *p, uint64_t fds_addr, uint64_t nfds,
         if (timeout_ms > 0)
             sched_sleep_ms((uint64_t)timeout_ms);
         else if (timeout_ms < 0) {
-            for (;;)
+            for (;;) {
+                if (signal_interruptible(sched_get_current()))
+                    return -EINTR;
                 sched_sleep_ms(1000);
+            }
         }
         return 0;
     }
@@ -951,6 +1085,12 @@ int64_t sys_poll(struct process *p, uint64_t fds_addr, uint64_t nfds,
             free(ev);
             free(kf);
             return r != 0 ? r : ready;
+        }
+        if (signal_interruptible(sched_get_current())) {
+            free(fds);
+            free(ev);
+            free(kf);
+            return -EINTR;
         }
         poll_sleep_slice(p, fds, ev, (int)nfds, 10);
         free(fds);
@@ -1124,6 +1264,8 @@ static int64_t select_loop(struct process *p, const uint64_t *in_r,
             }
             return r != 0 ? r : ready;
         }
+        if (signal_interruptible(sched_get_current()))
+            return -EINTR;
         poll_sleep_slice(p, fds, ev, cnt, 10);
     }
 }
@@ -1335,6 +1477,8 @@ int64_t sys_epoll_wait(struct process *p, uint64_t epfd, uint64_t events_addr,
         }
         if (out > 0 || timeout_ms == 0 || past_deadline(dl))
             return out;
+        if (signal_interruptible(sched_get_current()))
+            return -EINTR;
         poll_sleep_slice(p, fds, ev, set->count, 5);
     }
 }
@@ -1390,9 +1534,12 @@ static int futex_key_and_read(struct process *p, uint64_t uaddr,
 
 /* Узлы освобождает сам ждущий поток после пробуждения: иначе гонка
    с переиспользованием адреса узла другим waiter-ом. */
+uint64_t futex_wake_seq; /* счётчик пробуждений futex (для futex_waitv) */
+
 static int futex_do_wake(struct futex_obj *o, int max)
 {
     int woken = 0;
+    futex_wake_seq++;
     while (o && o->head && woken < max) {
         struct futex_waiter *w = o->head;
         o->head = w->next;
@@ -1425,7 +1572,6 @@ int64_t sys_futex(struct process *p, thread_t *cur, uint64_t uaddr,
     uint32_t curval = 0;
     struct futex_obj *o;
     int r;
-    (void)cur;
     switch (op) {
     case 0: /* FUTEX_WAIT */
     case 9: { /* FUTEX_WAIT_BITSET */
@@ -1460,16 +1606,23 @@ int64_t sys_futex(struct process *p, thread_t *cur, uint64_t uaddr,
            случае освобождаем мы (wake только выцепляет). */
         {
             struct futex_waiter **pp = &o->head;
+            bool still_linked = false;
             while (*pp) {
                 if (*pp == w) {
                     *pp = w->next;
+                    still_linked = true;
                     break;
                 }
                 pp = &(*pp)->next;
             }
             free(w);
+            if (!still_linked)
+                return 0; /* разбудил futex-WAKE */
+            if (signal_interruptible(cur))
+                return -EINTR;
+            (void)woken;
+            return -ETIMEDOUT;
         }
-        return woken ? 0 : -ETIMEDOUT;
     }
     case 1: /* FUTEX_WAKE */
     case 10: { /* FUTEX_WAKE_BITSET */
@@ -1757,7 +1910,7 @@ int procfd_sys_open(struct process *p, int fd)
 /* mmap бэкендов                                                       */
 /* ------------------------------------------------------------------ */
 
-static int64_t map_place(struct process *p, uint64_t addr, uint64_t need,
+int64_t map_place(struct process *p, uint64_t addr, uint64_t need,
                          uint64_t flags, uint64_t *va_out)
 {
     if (flags & MAP_FIXED) {
@@ -2007,6 +2160,42 @@ static int64_t rw_at(struct process *p, struct open_file_desc *ofd,
                         : pipe_read_ofd(ofd, buf, count, nb);
     }
     return -EINVAL;
+}
+
+/* peek для tee(2): чтение из начала кольца без потребления. */
+int64_t pipe_peek_ofd(struct open_file_desc *ofd, void *buf, uint64_t count)
+{
+    struct pipe_end *e = (struct pipe_end *)ofd->obj;
+    struct pipe_obj *o;
+    if (!e || e->write_end)
+        return -EINVAL;
+    o = e->o;
+    if (!o)
+        return -EINVAL;
+    for (;;) {
+        uint64_t n = count, done = 0;
+        if (o->count == 0) {
+            if (o->writers == 0)
+                return 0;
+            if (ofd->flags & 04000 /* O_NONBLOCK */)
+                return -EAGAIN;
+            if (signal_interruptible(sched_get_current()))
+                return -EINTR;
+            sched_sleep_ms(5);
+            continue;
+        }
+        if (n > o->count)
+            n = o->count;
+        while (done < n) {
+            uint64_t idx = (o->head + done) % o->cap;
+            uint64_t chunk = o->cap - idx;
+            if (chunk > n - done)
+                chunk = n - done;
+            memcpy((uint8_t *)buf + done, o->buf + idx, (size_t)chunk);
+            done += chunk;
+        }
+        return (int64_t)done;
+    }
 }
 
 int64_t sys_readv(struct process *p, uint64_t fd, uint64_t iov_addr,

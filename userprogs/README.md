@@ -18,6 +18,8 @@
 | `env.c` | `env` | переменные окружения |
 | `shmtest.c` | `shmtest` | POSIX SHM: `shm_open`+`mmap(MAP_SHARED)`, родитель пишет — ребёнок читает |
 | `socktest.c` | `socktest` | TCP loopback + `poll`: listen/accept vs connect/send/recv |
+| `sigtest.c` | `sigtest` | сигналы: `sigaction`/`signal`, `raise`, `sigprocmask`, pending |
+| `unixtest.c` | `unixtest` | AF_UNIX: `socketpair` + именованный datagram в `/tmp` |
 
 ## Правила сборки (важно)
 

@@ -96,27 +96,46 @@ int sys_strncpy_from_user(struct process *p, char *dst, const char *src,
 int sys_make_absolute(struct process *p, const char *path, char *out,
                          size_t cap)
 {
+    char tmp[512];
     if (!path || !path[0])
         return -ENOENT;
     if (path[0] == '/') {
         size_t n = strlen(path);
+        if (n >= sizeof(tmp))
+            return -ENAMETOOLONG;
+        memcpy(tmp, path, n + 1);
+    } else {
+        const char *cwd = (p && p->cwd[0]) ? p->cwd : "/";
+        size_t clen = strlen(cwd);
+        size_t plen = strlen(path);
+        size_t o = clen;
+        if (clen + 1 + plen >= sizeof(tmp))
+            return -ENAMETOOLONG;
+        memcpy(tmp, cwd, clen);
+        if (o == 0 || tmp[o - 1] != '/')
+            tmp[o++] = '/';
+        memcpy(tmp + o, path, plen);
+        tmp[o + plen] = 0;
+    }
+    /* chroot(2): все абсолютные пути получают префикс корня процесса. */
+    if (p && p->chroot_path[0]) {
+        size_t clen = strlen(p->chroot_path);
+        if (strncmp(tmp, p->chroot_path, clen) != 0) {
+            size_t tlen = strlen(tmp);
+            if (clen + tlen >= cap)
+                return -ENAMETOOLONG;
+            memcpy(out, p->chroot_path, clen);
+            memcpy(out + clen, tmp, tlen + 1);
+            return 0;
+        }
+    }
+    {
+        size_t n = strlen(tmp);
         if (n >= cap)
             return -ENAMETOOLONG;
-        memcpy(out, path, n + 1);
+        memcpy(out, tmp, n + 1);
         return 0;
     }
-    const char *cwd = (p && p->cwd[0]) ? p->cwd : "/";
-    size_t clen = strlen(cwd);
-    size_t plen = strlen(path);
-    if (clen + 1 + plen >= cap)
-        return -ENAMETOOLONG;
-    memcpy(out, cwd, clen);
-    size_t o = clen;
-    if (o == 0 || out[o - 1] != '/')
-        out[o++] = '/';
-    memcpy(out + o, path, plen);
-    out[o + plen] = 0;
-    return 0;
 }
 
 static int sys_read(struct process *p, struct open_file_desc *ofd,
@@ -147,9 +166,19 @@ static int sys_read(struct process *p, struct open_file_desc *ofd,
     }
     if (ofd->kind == OFD_KIND_SOCKET)
         return (int)sock_read_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_UNXSOCK)
+        return (int)unix_read_ofd(ofd, buf, count);
     if (ofd->kind == OFD_KIND_PIPE)
         return (int)pipe_read_ofd(ofd, buf, count,
                                   (ofd->flags & O_NONBLOCK) != 0);
+    if (ofd->kind == OFD_KIND_TIMERFD)
+        return (int)timerfd_read_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_EVENTFD)
+        return (int)eventfd_read_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_SIGNALFD)
+        return (int)signalfd_read_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_INOTIFY)
+        return (int)inotify_read_ofd(ofd, buf, count);
     return -EINVAL;
 }
 
@@ -181,9 +210,13 @@ static int sys_write(struct process *p, struct open_file_desc *ofd,
     }
     if (ofd->kind == OFD_KIND_SOCKET)
         return (int)sock_write_ofd(ofd, buf, count);
+    if (ofd->kind == OFD_KIND_UNXSOCK)
+        return (int)unix_write_ofd(ofd, buf, count);
     if (ofd->kind == OFD_KIND_PIPE)
         return (int)pipe_write_ofd(ofd, buf, count,
                                    (ofd->flags & O_NONBLOCK) != 0);
+    if (ofd->kind == OFD_KIND_EVENTFD)
+        return (int)eventfd_write_ofd(ofd, buf, count);
     return -EINVAL;
 }
 
@@ -330,11 +363,16 @@ static int sys_fstat(struct process *p, struct open_file_desc *ofd,
         st.mode = S_IFREG | 0600;
         st.size = o ? o->size : 0;
         st.nlink = 1;
-    } else if (ofd->kind == OFD_KIND_SOCKET) {
+    } else if (ofd->kind == OFD_KIND_SOCKET || ofd->kind == OFD_KIND_UNXSOCK) {
         st.mode = S_IFSOCK | 0777;
         st.nlink = 1;
     } else if (ofd->kind == OFD_KIND_PIPE) {
         st.mode = S_IFIFO | 0600;
+        st.nlink = 1;
+    } else if (ofd->kind == OFD_KIND_TIMERFD || ofd->kind == OFD_KIND_EVENTFD ||
+               ofd->kind == OFD_KIND_SIGNALFD || ofd->kind == OFD_KIND_INOTIFY ||
+               ofd->kind == OFD_KIND_PIDFD || ofd->kind == OFD_KIND_IORING) {
+        st.mode = 0020000 | 0600; /* S_IFCHR */
         st.nlink = 1;
     } else {
         struct drm_device *dev = drm_get_device(ofd->drm_index);
@@ -383,7 +421,10 @@ static int sys_lseek(struct process *p, struct open_file_desc *ofd,
         return (int)np;
     }
     if (ofd->kind == OFD_KIND_SOCKET || ofd->kind == OFD_KIND_EPOLL ||
-        ofd->kind == OFD_KIND_PIPE)
+        ofd->kind == OFD_KIND_PIPE || ofd->kind == OFD_KIND_UNXSOCK ||
+        ofd->kind == OFD_KIND_TIMERFD || ofd->kind == OFD_KIND_EVENTFD ||
+        ofd->kind == OFD_KIND_SIGNALFD || ofd->kind == OFD_KIND_INOTIFY ||
+        ofd->kind == OFD_KIND_PIDFD || ofd->kind == OFD_KIND_IORING)
         return -ESPIPE;
     return -EINVAL;
 }
@@ -441,6 +482,8 @@ static int64_t sys_mmap(struct process *p, uint64_t addr, uint64_t len,
         return sys_mmap_fb(p, ofd, addr, len, prot, flags, offset);
     if (ofd->kind == OFD_KIND_MEMFD)
         return sys_mmap_memfd(p, ofd, addr, len, prot, flags, offset);
+    if (ofd->kind == OFD_KIND_IORING)
+        return sys_mmap_iouring(p, ofd, addr, len, prot, flags, offset);
     if (ofd->kind == OFD_KIND_VFS)
         return sys_mmap_file(p, ofd, addr, len, prot, flags, offset);
     return -ENODEV;
@@ -819,6 +862,20 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     thread_t *cur = sched_get_current();
     struct process *p = cur ? cur->process : NULL;
     process_apply_creds(p);
+    if (cur && regs) {
+        memcpy(cur->saved_regs, regs, sizeof(cur->saved_regs));
+        cur->last_syscall_nr = nr;
+        ptrace_syscall_stop_hook(p, cur, regs, true, 0);
+        if (cur->regs_dirty) {
+            memcpy(regs, cur->saved_regs, sizeof(cur->saved_regs));
+            cur->regs_dirty = false;
+        }
+    }
+    {
+        int64_t sc = seccomp_check(p, nr, a1, a2, a3, a4, a5, a6);
+        if (sc != 0)
+            return sc;
+    }
     int64_t ret = -ENOSYS;
     switch (nr) {
     case SYS_read: {
@@ -876,6 +933,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     }
     case SYS_execve:
         ret = p ? sys_execve(p, cur, a1, a2, a3, regs) : -EINVAL;
+        if (ret == 0)
+            signal_reset_on_exec(p);
         break;
     case SYS_fork:
         ret = p ? sys_fork(p, regs) : -ENOMEM;
@@ -903,18 +962,20 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             break;
         }
         for (;;) {
-            int code = 0;
+            int code = 0, sig = 0, stopsig = 0;
             uint64_t cpid = 0;
-            int r = process_child_wait(p, (uint64_t)(int64_t)a1, &code, &cpid);
+            int r = process_child_wait_ex(p, (uint64_t)(int64_t)a1, (int)a3,
+                                          &code, &cpid, &sig, &stopsig);
             if (r < 0) {
                 ret = r;
                 break;
             }
-            if (r == 1) {
+            if (r == 1 || r == 2) {
+                int status = (r == 2) ? ((stopsig << 8) | 0x7f)
+                                      : (sig ? sig : ((code & 0xff) << 8));
                 if (a2) {
-                    int status = (code & 0xff) << 8;
                     int cr = sys_copy_to_user(p, (void *)(uintptr_t)a2, &status,
-                                          sizeof(status));
+                                              sizeof(status));
                     ret = cr != 0 ? cr : (int64_t)cpid;
                 } else {
                     ret = (int64_t)cpid;
@@ -923,6 +984,10 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             }
             if (a3 & 1) { /* WNOHANG */
                 ret = 0;
+                break;
+            }
+            if (signal_interruptible(cur)) {
+                ret = -EINTR;
                 break;
             }
             yield_cpu();
@@ -1021,10 +1086,28 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                 ms += (uint64_t)req.sec * 1000ULL;
             if (req.nsec > 0)
                 ms += (uint64_t)(req.nsec / 1000000);
-            sched_sleep_ms(ms);
+            {
+                uint64_t dl = sched_get_time_ns() + ms * 1000000ULL;
+                ret = 0;
+                while (sched_get_time_ns() < dl) {
+                    uint64_t left_ms;
+                    if (signal_interruptible(cur)) {
+                        ret = -EINTR;
+                        break;
+                    }
+                    left_ms = (dl - sched_get_time_ns()) / 1000000ULL;
+                    sched_sleep_ms(left_ms > 10 ? 10 : (left_ms ? left_ms : 1));
+                }
+                if (ret == -EINTR) {
+                    uint64_t left_ns = dl > sched_get_time_ns()
+                                           ? dl - sched_get_time_ns()
+                                           : 0;
+                    rem.sec = (int64_t)(left_ns / 1000000000ULL);
+                    rem.nsec = (int64_t)(left_ns % 1000000000ULL);
+                }
+            }
             if (a2)
                 sys_copy_to_user(p, (void *)(uintptr_t)a2, &rem, sizeof(rem));
-            ret = 0;
         }
         break;
     }
@@ -1151,7 +1234,45 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = 0;
         break;
     case SYS_kill:
-        ret = (p && ((uint64_t)(int64_t)a1 == p->pid || a1 == 0)) ? 0 : -EPERM;
+        ret = sys_kill_pid(p, cur, a1, a2, -1 /* SI_USER */, 0);
+        break;
+    case SYS_tkill: {
+        thread_t *t = sched_get_by_tid(a1);
+        ret = (t && t->process) ? sys_kill_pid(p, cur, t->process->pid, a2,
+                                               -1, 0)
+                                : -ESRCH;
+        break;
+    }
+    case SYS_tgkill: {
+        thread_t *t = sched_get_by_tid(a2);
+        ret = (t && t->process && t->process->pid == a1)
+                  ? sys_kill_pid(p, cur, a1, a3, -1, 0)
+                  : -ESRCH;
+        break;
+    }
+    case SYS_rt_sigaction:
+        ret = sys_rt_sigaction(p, a1, a2, a3, a4);
+        break;
+    case SYS_rt_sigprocmask:
+        ret = sys_rt_sigprocmask(p, cur, a1, a2, a3, a4);
+        break;
+    case SYS_rt_sigreturn:
+        ret = sys_rt_sigreturn(p, cur, regs);
+        break;
+    case SYS_rt_sigpending:
+        ret = sys_rt_sigpending(p, cur, a1, a2);
+        break;
+    case SYS_rt_sigsuspend:
+        ret = sys_rt_sigsuspend(p, cur, a1, a2);
+        break;
+    case SYS_rt_sigtimedwait:
+        ret = sys_rt_sigtimedwait(p, cur, a1, a2, a3, a4);
+        break;
+    case SYS_rt_sigqueueinfo:
+        ret = sys_rt_sigqueueinfo(p, a1, a2, a3);
+        break;
+    case SYS_sigaltstack:
+        ret = sys_sigaltstack(p, a1, a2);
         break;
     case SYS_arch_prctl: {
         if (!cur) {
@@ -1353,10 +1474,206 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             ret = -ESRCH;
         }
         break;
+    case SYS_madvise:
+        ret = process_madvise(p, a1, a2, (int)a3);
+        break;
+    case SYS_mremap:
+        ret = (int64_t)process_mremap(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_mincore:
+        ret = sys_mincore(p, a1, a2, a3);
+        break;
+    case SYS_flock:
+        ret = sys_flock(p, a1, a2);
+        break;
+    case SYS_faccessat:
+    case SYS_fchmodat:
+    case SYS_fchownat:
+    case SYS_futimesat:
+    case SYS_linkat:
+    case SYS_mkdirat:
+    case SYS_mknodat:
+    case SYS_readlinkat:
+    case SYS_renameat:
+    case SYS_renameat2:
+    case SYS_symlinkat:
+    case SYS_unlinkat:
+    case SYS_utimensat:
+        ret = sys_at_common(p, nr, a1, a2, a3, a4, a5, a6);
+        break;
+    case SYS_statx:
+        ret = sys_statx(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_timerfd_create:
+        ret = sys_timerfd_create(p, a1, a2);
+        break;
+    case SYS_timerfd_settime:
+        ret = sys_timerfd_settime(p, a1, a2, a3, a4);
+        break;
+    case SYS_timerfd_gettime:
+        ret = sys_timerfd_gettime(p, a1, a2);
+        break;
+    case SYS_eventfd2:
+    case SYS_eventfd:
+        ret = sys_eventfd2(p, a1, a2);
+        break;
+    case SYS_signalfd4:
+        ret = sys_signalfd4(p, a1, a2, a3, a4);
+        break;
+    case SYS_signalfd:
+        ret = sys_signalfd4(p, a1, a2, a3, 0);
+        break;
+    case SYS_inotify_init1:
+        ret = sys_inotify_init1(p, a1);
+        break;
+    case SYS_inotify_init:
+        ret = sys_inotify_init1(p, 0);
+        break;
+    case SYS_inotify_add_watch:
+        ret = sys_inotify_add_watch(p, a1, a2, a3);
+        break;
+    case SYS_inotify_rm_watch:
+        ret = sys_inotify_rm_watch(p, a1, a2);
+        break;
+    case SYS_pidfd_open:
+        ret = sys_pidfd_open(p, a1, a2);
+        break;
+    case SYS_pidfd_send_signal:
+        ret = sys_pidfd_send_signal(p, a1, a2, a3, a4);
+        break;
+    case SYS_sendfile:
+        ret = sys_sendfile(p, a1, a2, a3, a4);
+        break;
+    case SYS_splice:
+        ret = sys_splice(p, a1, a2, a3, a4, a5, a6);
+        break;
+    case SYS_tee:
+        ret = sys_tee(p, a1, a2, a3, a4);
+        break;
+    case SYS_vmsplice:
+        ret = sys_vmsplice(p, a1, a2, a3, a4);
+        break;
+    case SYS_copy_file_range:
+        ret = sys_copy_file_range(p, a1, a2, a3, a4, a5, a6);
+        break;
+    case SYS_fallocate:
+        ret = sys_fallocate(p, a1, a2, a3, a4);
+        break;
+    case SYS_statfs:
+        ret = sys_statfs_common(p, a1, a2, 0, 0);
+        break;
+    case SYS_fstatfs:
+        ret = sys_statfs_common(p, 0, a2, 1, a1);
+        break;
+    case SYS_syncfs: {
+        struct open_file_desc *ofd = process_fd_get(p, (int)a1);
+        ret = ofd ? vfs_sync() : -EBADF;
+        break;
+    }
+    case SYS_timer_create:
+    case SYS_timer_settime:
+    case SYS_timer_gettime:
+    case SYS_timer_getoverrun:
+    case SYS_timer_delete:
+        ret = sys_posix_timer(p, nr, a1, a2, a3, a4);
+        break;
+    case SYS_getitimer:
+    case SYS_setitimer:
+    case SYS_alarm:
+        ret = sys_itimer(p, nr, a1, a2, a3);
+        break;
+    case SYS_clock_nanosleep:
+        ret = sys_clock_nanosleep(p, a1, a2, a3, a4);
+        break;
+    case SYS_prctl:
+        ret = sys_prctl(p, cur, a1, a2, a3, a4, a5);
+        break;
+    case SYS_ptrace:
+        ret = sys_ptrace(p, cur, a1, a2, a3, a4);
+        break;
+    case SYS_seccomp:
+        ret = sys_seccomp(p, a1, a2, a3);
+        break;
+    case SYS_mount:
+    case SYS_umount2:
+    case SYS_pivot_root:
+    case SYS_chroot:
+        ret = sys_mount_family(p, nr, a1, a2, a3, a4, a5);
+        break;
+    case SYS_unshare:
+        ret = sys_unshare(p, a1);
+        break;
+    case SYS_setns:
+        ret = sys_setns(p, a1, a2);
+        break;
+    case SYS_sched_setaffinity:
+    case SYS_sched_getaffinity:
+        ret = sys_sched_affinity(p, cur, nr, a1, a2, a3);
+        break;
+    case SYS_getcpu:
+        ret = sys_getcpu(p, a1, a2, a3);
+        break;
+    case SYS_rseq:
+        ret = sys_rseq(p, cur, a1, a2, a3, a4);
+        break;
+    case SYS_set_robust_list:
+        ret = sys_set_robust_list(p, cur, a1, a2);
+        break;
+    case SYS_get_robust_list:
+        ret = sys_get_robust_list(p, cur, a1, a2, a3);
+        break;
+    case SYS_personality:
+        ret = sys_personality(p, a1);
+        break;
+    case SYS_mlock:
+    case SYS_munlock:
+    case SYS_mlockall:
+    case SYS_munlockall:
+    case SYS_mlock2:
+    case SYS_mbind:
+        ret = sys_mlock_family(p, nr, a1, a2, a3);
+        break;
+    case SYS_get_mempolicy:
+        ret = sys_get_mempolicy(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_futex_waitv:
+        ret = sys_futex_waitv(p, cur, a1, a2, a3, a4, a5);
+        break;
+    case SYS_epoll_pwait2:
+        ret = sys_epoll_pwait2(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_io_uring_setup:
+        ret = sys_io_uring_setup(p, a1, a2);
+        break;
+    case SYS_io_uring_enter:
+        ret = sys_io_uring_enter(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_io_uring_register:
+        ret = sys_io_uring_register(p, a1, a2, a3, a4);
+        break;
+    case SYS_io_setup:
+        ret = sys_io_setup(p, a1, a2);
+        break;
+    case SYS_io_destroy:
+        ret = sys_io_destroy(p, a1);
+        break;
+    case SYS_io_submit:
+        ret = sys_io_submit(p, a1, a2, a3);
+        break;
+    case SYS_io_getevents:
+        ret = sys_io_getevents(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_io_cancel:
+        ret = sys_io_cancel(p, a1, a2, a3);
+        break;
     default:
         ret = -ENOSYS;
         break;
     }
     process_apply_creds(NULL);
+    if (p && regs && nr != SYS_exit && nr != SYS_exit_group)
+        signal_deliver_syscall_exit(p, cur, regs, ret);
+    if (p && regs && nr != SYS_exit && nr != SYS_exit_group)
+        ptrace_syscall_stop_hook(p, cur, regs, false, ret);
     return ret;
 }

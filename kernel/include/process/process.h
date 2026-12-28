@@ -34,6 +34,13 @@
 #define OFD_KIND_EPOLL         4
 #define OFD_KIND_MEMFD         5
 #define OFD_KIND_PIPE          6
+#define OFD_KIND_TIMERFD       7
+#define OFD_KIND_EVENTFD       8
+#define OFD_KIND_SIGNALFD      9
+#define OFD_KIND_INOTIFY       10
+#define OFD_KIND_PIDFD         11
+#define OFD_KIND_UNXSOCK       12
+#define OFD_KIND_IORING        13
 
 /* Внутренний флаг региона: страницы принадлежат объекту (memfd), unmap их
    не освобождает; aux держит ссылку на объект. */
@@ -55,6 +62,7 @@ struct open_file_desc {
     uint64_t pos;
     int lwip_sock;              /* OFD_KIND_SOCKET: дескриптор lwIP */
     void *obj;                  /* epoll_set* / memfd_obj* / pipe_obj* */
+    char path[PROCESS_PATH_MAX]; /* абсолютный путь (для *at и /proc/self/fd) */
 };
 
 typedef struct cred {
@@ -111,6 +119,17 @@ void futex_wake_addr(struct process *p, uint64_t uaddr, int n);
 void file_map_ref(struct file_map_obj *o);
 void file_map_unref(struct file_map_obj *o);
 
+/* Действие процесса при получении сигнала (kernel_sigaction из rt_sigaction). */
+struct sig_action {
+    uint64_t handler;   /* 0 = SIG_DFL, 1 = SIG_IGN, иначе адрес обработчика */
+    uint64_t flags;     /* SA_* */
+    uint64_t restorer;
+    uint64_t mask;      /* дополнительно блокируемые на время обработчика */
+};
+
+#define SIG_DFL_HANDLER 0
+#define SIG_IGN_HANDLER 1
+
 struct process {
     uint64_t pid;
     uint64_t ppid;
@@ -136,6 +155,33 @@ struct process {
     struct process *child_next;
     struct process *next_all;
     struct process *next_zombie;
+    /* --- сигналы (sys_signals.c) --- */
+    struct sig_action sig_actions[65]; /* 1..64; [0] не используется */
+    uint64_t sig_pending;              /* бит signo-1 */
+    struct {
+        int32_t code;
+        uint32_t pid;
+        uint32_t uid;
+        uint64_t value;
+    } sigq[65];                        /* siginfo последнего отправителя */
+    bool stopped;                      /* SIGSTOP/TSTP: процесс остановлен */
+    int stop_signal;                   /* каким сигналом остановлен */
+    bool stop_reported;                /* WUNTRACED уже сообщил родителю */
+    int exit_signal;                   /* 0 - обычный exit, иначе signo смерти */
+    uint64_t altstack_sp;              /* sigaltstack */
+    uint32_t altstack_size;
+    int altstack_flags;                /* SS_ONSTACK (1) */
+    void *seccomp_filter;              /* struct sock_filter_prog* (sys_extra.c) */
+    uint64_t ptrace_tracer;            /* pid трассировщика, 0 = нет */
+    bool ptrace_stopped;               /* остановлен под ptrace */
+    char comm[16];                     /* prctl PR_SET_NAME */
+    int pdeath_signal;                 /* PR_SET_PDEATHSIG: сигнал при смерти родителя */
+    int dumpable;                      /* PR_SET_DUMPABLE (0 в хранилище = дефолт 1 при чтении) */
+    int no_new_privs;                  /* PR_SET_NO_NEW_PRIVS */
+    int securebits;                    /* PR_SET_SECUREBITS */
+    uint64_t cap_dropped;              /* PR_CAPBSET_DROP: биты сброшенных capability */
+    uint32_t personality;              /* personality(2) */
+    char chroot_path[PROCESS_PATH_MAX]; /* chroot(2): префикс всех абсолютных путей */
 };
 
 void process_init(void);
@@ -168,6 +214,10 @@ int process_add_region_ex(struct process *p, uint64_t start, uint64_t end,
 void epoll_obj_release(void *obj);
 void socket_obj_release(int lwip_sock);
 void pipe_obj_release(void *obj);
+void extra_ofd_release(int kind, void *obj); /* timerfd/eventfd/.../iouring */
+int process_madvise(struct process *p, uint64_t addr, uint64_t size, int advice);
+uint64_t process_mremap(struct process *p, uint64_t old_addr, uint64_t old_size,
+                        uint64_t new_size, uint64_t flags, uint64_t new_addr);
 uint64_t process_anon_map(struct process *p, uint64_t addr, uint64_t size,
                           uint32_t prot, uint32_t flags);
 int process_unmap(struct process *p, uint64_t addr, uint64_t size);
@@ -183,6 +233,12 @@ void process_reap_zombies(void);
 struct process *process_find_child(struct process *parent, uint64_t pid);
 int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
                        uint64_t *pid_out);
+/* Расширенное ожидание: *sig_out = signo смерти сигналом (0 - обычный exit),
+   *stop_out = signo остановки (0 - нет). Возврат как у process_child_wait,
+   плюс 2 = ребёнок остановлен (WUNTRACED). */
+int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
+                          int *code_out, uint64_t *pid_out, int *sig_out,
+                          int *stop_out);
 void process_free_shell(struct process *p);
 
 #endif

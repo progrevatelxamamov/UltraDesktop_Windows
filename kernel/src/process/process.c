@@ -689,6 +689,8 @@ void process_ofd_release(struct open_file_desc *ofd)
             memfd_unref((struct memfd_obj *)ofd->obj);
         else if (ofd->kind == OFD_KIND_PIPE)
             pipe_obj_release(ofd->obj);
+        else if (ofd->kind >= OFD_KIND_TIMERFD)
+            extra_ofd_release(ofd->kind, ofd->obj);
         free(ofd);
     }
 }
@@ -1097,6 +1099,17 @@ int process_fork(struct process *parent, struct interrupt_frame *frame,
                 memcpy(dst, src, PAGE_SIZE);
         }
     }
+    for (int si = 1; si <= 64; si++) {
+        if (parent->sig_actions[si].handler == SIG_IGN_HANDLER)
+            child->sig_actions[si] = parent->sig_actions[si];
+        /* пойманные обработчики в ребёнке сбрасываются в SIG_DFL */
+    }
+    memcpy(child->comm, parent->comm, sizeof(child->comm));
+    child->no_new_privs = parent->no_new_privs;
+    child->securebits = parent->securebits;
+    child->cap_dropped = parent->cap_dropped;
+    child->personality = parent->personality;
+    /* pdeath_signal у ребёнка сброшен (семантика fork в Linux) */
     child->mmap_next = parent->mmap_next;
     child->lib_next = parent->lib_next;
     child->entry = parent->entry;
@@ -1121,6 +1134,8 @@ int process_fork(struct process *parent, struct interrupt_frame *frame,
     }
     thread_t *ct = sched_get_by_tid(tid);
     if (ct) {
+        ct->sig_blocked = pt ? pt->sig_blocked : 0;
+        ct->affinity = pt ? pt->affinity : 0;
         struct interrupt_frame *cf = ct->frame;
         if (cf) {
             cf->r15 = frame->r15;
@@ -1219,34 +1234,287 @@ struct process *process_find_child(struct process *parent, uint64_t pid)
     return NULL;
 }
 
-int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
-                       uint64_t *pid_out)
+struct wait_trace_scan_ctx {
+    struct process *parent;
+    int options;
+    struct process *found;
+    int signo_stopped;
+    bool any_traced;
+};
+
+static void wait_trace_scan_cb(struct process *x, void *vctx)
+{
+    struct wait_trace_scan_ctx *ctx = (struct wait_trace_scan_ctx *)vctx;
+    if (!x || !ctx->parent || x == ctx->parent || ctx->found)
+        return;
+    if (x->ptrace_tracer != ctx->parent->pid)
+        return;
+    ctx->any_traced = true;
+    if (x->exited) {
+        ctx->found = x;
+        return;
+    }
+    if ((ctx->options & 2 /* WUNTRACED */) && x->stopped && !x->stop_reported) {
+        ctx->found = x;
+        ctx->signo_stopped = x->stop_signal ? x->stop_signal : 20;
+    }
+}
+
+int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
+                          int *code_out, uint64_t *pid_out, int *sig_out,
+                          int *stop_out)
 {
     struct process *c = NULL;
-    if (pid == 0 || pid == (uint64_t)-1) {
+    const bool any = (pid == 0 || pid == (uint64_t)-1);
+    int signo_stopped = 0;
+    if (sig_out)
+        *sig_out = 0;
+    if (stop_out)
+        *stop_out = 0;
+    if (any) {
         for (struct process *ch = parent ? parent->children : NULL; ch;
              ch = ch->child_next) {
             if (ch->exited) {
                 c = ch;
                 break;
             }
+            if ((options & 2 /*WUNTRACED*/) && ch->stopped && !ch->stop_reported) {
+                c = ch;
+                signo_stopped = ch->stop_signal ? ch->stop_signal : 20;
+                break;
+            }
+        }
+        if (!c && parent) {
+            struct wait_trace_scan_ctx tctx;
+            tctx.parent = parent;
+            tctx.options = options;
+            tctx.found = NULL;
+            tctx.signo_stopped = 0;
+            tctx.any_traced = false;
+            process_list_foreach(wait_trace_scan_cb, &tctx);
+            if (tctx.found) {
+                c = tctx.found;
+                signo_stopped = tctx.signo_stopped;
+            } else if (tctx.any_traced) {
+                return 0;
+            }
         }
         if (!c && parent && parent->children)
             return 0;
     } else {
         c = process_find_child(parent, pid);
+        if (!c && parent) {
+            struct process *t = process_by_pid(pid);
+            if (t && t->ptrace_tracer == parent->pid)
+                c = t;
+        }
         if (!c)
             return -ECHILD;
-        if (!c->exited)
-            return 0;
+        if (!c->exited) {
+            if ((options & 2) && c->stopped && !c->stop_reported) {
+                signo_stopped = c->stop_signal ? c->stop_signal : 20;
+            } else {
+                return 0;
+            }
+        }
     }
     if (!c)
         return -ECHILD;
+    if (signo_stopped) {
+        c->stop_reported = true;
+        if (stop_out)
+            *stop_out = signo_stopped;
+        if (pid_out)
+            *pid_out = c->pid;
+        return 2;
+    }
     if (code_out)
         *code_out = c->exit_code;
+    if (sig_out)
+        *sig_out = c->exit_signal;
     if (pid_out)
         *pid_out = c->pid;
     destroy_contents(c);
     process_free_shell(c);
     return 1;
+}
+
+int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
+                       uint64_t *pid_out)
+{
+    return process_child_wait_ex(parent, pid, 0, code_out, pid_out, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* madvise / mremap                                                    */
+/* ------------------------------------------------------------------ */
+
+#define MADV_NORMAL_L        0
+#define MADV_RANDOM_L        1
+#define MADV_SEQUENTIAL_L    2
+#define MADV_WILLNEED_L      3
+#define MADV_DONTNEED_L      4
+#define MADV_FREE_L          8
+#define MADV_REMOVE_L        9
+#define MADV_DONTFORK_L      10
+#define MADV_DOFORK_L        11
+#define MADV_MERGEABLE_L     12
+#define MADV_UNMERGEABLE_L   13
+#define MADV_HUGEPAGE_L      14
+#define MADV_NOHUGEPAGE_L    15
+#define MADV_DONTDUMP_L      16
+#define MADV_WIPEONFORK_L    18
+#define MADV_COLD_L          19
+#define MADV_PAGEOUT_L       20
+#define MADV_POPULATE_READ_L 22
+#define MADV_POPULATE_WRITE_L 23
+
+static struct vm_region *region_containing(struct process *p, uint64_t va)
+{
+    for (struct vm_region *r = p->regions; r; r = r->next)
+        if (va >= r->start && va < r->end)
+            return r;
+    return NULL;
+}
+
+int process_madvise(struct process *p, uint64_t addr, uint64_t size, int advice)
+{
+    uint64_t start, end;
+    if (!p || size == 0)
+        return -EINVAL;
+    start = addr & ~(PAGE_SIZE - 1);
+    end = align_up(addr + size);
+    switch (advice) {
+    case MADV_NORMAL_L:
+    case MADV_RANDOM_L:
+    case MADV_SEQUENTIAL_L:
+    case MADV_WILLNEED_L:
+    case MADV_DONTFORK_L:
+    case MADV_DOFORK_L:
+    case MADV_MERGEABLE_L:
+    case MADV_UNMERGEABLE_L:
+    case MADV_HUGEPAGE_L:
+    case MADV_NOHUGEPAGE_L:
+    case MADV_DONTDUMP_L:
+    case MADV_COLD_L:
+    case MADV_PAGEOUT_L:
+    case MADV_POPULATE_READ_L:
+    case MADV_POPULATE_WRITE_L:
+        return 0;
+    case MADV_DONTNEED_L:
+    case MADV_FREE_L:
+    case MADV_REMOVE_L:
+    case MADV_WIPEONFORK_L:
+        break;
+    default:
+        return -EINVAL;
+    }
+    /* Диапазон обязан целиком лежать в region-ах. */
+    for (uint64_t va = start; va < end;) {
+        struct vm_region *r = region_containing(p, va);
+        if (!r)
+            return -ENOMEM;
+        va = r->end;
+    }
+    for (uint64_t va = start; va < end; va += PAGE_SIZE) {
+        struct vm_region *r = region_containing(p, va);
+        int shared_file = (r->flags & MAP_SHARED) != 0;
+        void *kva = process_kva(p, va);
+        if (!kva)
+            continue;
+        if (shared_file) {
+            /* MAP_SHARED: DONTNEED сбрасывает только кэш страниц;
+               файл/memfd не трогаем. */
+            continue;
+        }
+        if (advice == MADV_REMOVE_L) {
+            if (r->aux) {
+                /* REMOVE на memfd-приватном регионе: зануление копии. */
+                memset(kva, 0, PAGE_SIZE);
+            } else {
+                return -ENOMEM;
+            }
+            continue;
+        }
+        memset(kva, 0, PAGE_SIZE);
+    }
+    return 0;
+}
+
+#define MREMAP_MAYMOVE_L 1
+#define MREMAP_FIXED_L   2
+#define MREMAP_DONTUNMAP_L 4
+
+uint64_t process_mremap(struct process *p, uint64_t old_addr, uint64_t old_size,
+                        uint64_t new_size, uint64_t flags, uint64_t new_addr)
+{
+    uint64_t osz, nsz, dst;
+    struct vm_region *r;
+    if (!p || new_size == 0)
+        return (uint64_t)-EINVAL;
+    if (flags & ~(uint64_t)(MREMAP_MAYMOVE_L | MREMAP_FIXED_L | MREMAP_DONTUNMAP_L))
+        return (uint64_t)-EINVAL;
+    if ((flags & MREMAP_FIXED_L) && !(flags & MREMAP_MAYMOVE_L))
+        return (uint64_t)-EINVAL;
+    osz = align_up(old_size);
+    nsz = align_up(new_size);
+    uint64_t ostart = old_addr & ~(PAGE_SIZE - 1);
+    r = region_containing(p, ostart);
+    if (!r || ostart + osz > r->end)
+        return (uint64_t)-ENOMEM;
+    if (nsz <= osz && !(flags & MREMAP_FIXED_L) && new_addr == 0) {
+        if (nsz < osz)
+            process_unmap(p, ostart + nsz, osz - nsz);
+        return ostart;
+    }
+    if (!(flags & (MREMAP_MAYMOVE_L | MREMAP_FIXED_L)))
+        return (uint64_t)-EAGAIN;
+    if (flags & MREMAP_DONTUNMAP_L)
+        return (uint64_t)-EINVAL; /* не поддерживаем (нет защиты от сбоев) */
+    if (flags & MREMAP_FIXED_L) {
+        dst = new_addr & ~(PAGE_SIZE - 1);
+        if (dst + nsz < dst)
+            return (uint64_t)-ENOMEM;
+        process_unmap(p, dst, nsz);
+    } else {
+        if (p->mmap_next < nsz + PAGE_SIZE)
+            return (uint64_t)-ENOMEM;
+        p->mmap_next -= nsz;
+        dst = p->mmap_next;
+    }
+    uint64_t file_off = r->file_off + (ostart - r->start);
+    void *aux = r->aux;
+    uint32_t prot = r->prot;
+    uint32_t rflags = r->flags & ~(uint64_t)MAP_FIXED;
+    uint32_t pte = process_prot_to_pte(prot);
+    if (process_add_region_ex(p, dst, dst + nsz, prot, rflags, aux, file_off) != 0)
+        return (uint64_t)-ENOMEM;
+    int shared_obj = aux != NULL && (rflags & MAP_SHARED) != 0;
+    for (uint64_t i = 0; i < nsz; i += PAGE_SIZE) {
+        uint64_t dva = dst + i;
+        if (i < osz) {
+            uint64_t phys = process_translate(p, ostart + i);
+            if (shared_obj && phys) {
+                vmm_map_page(p->pml4, phys, dva, pte);
+                continue;
+            }
+            uint64_t nphys = process_map_page_at(p, dva, prot);
+            if (!nphys)
+                continue;
+            void *dk = process_kva(p, dva);
+            void *sk = phys ? process_kva(p, ostart + i) : NULL;
+            if (dk)
+                memset(dk, 0, PAGE_SIZE);
+            if (dk && sk)
+                memcpy(dk, sk, PAGE_SIZE);
+        } else {
+            if (!process_map_page_at(p, dva, prot))
+                continue;
+            void *dk = process_kva(p, dva);
+            if (dk)
+                memset(dk, 0, PAGE_SIZE);
+        }
+    }
+    process_unmap(p, ostart, osz);
+    return dst;
 }
