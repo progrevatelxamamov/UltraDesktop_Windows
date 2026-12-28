@@ -21,21 +21,10 @@ firmware/nvidia/
 Нет файлов — `gpu gsp yes` и автозапуск при загрузке честно пишут
 «Прошивка не готова», карта остаётся в probe-режиме.
 
-## Откуда брать прошивки
+## Откуда прошивки
 
-Файлы 570.144 лежат в linux-firmware любого дистрибутива
-(`/usr/lib/firmware/nvidia/<chip>/gsp/*-570.144.bin`, могут быть `.zst`/`.xz`):
-
-```sh
-SRC=/usr/lib/firmware/nvidia
-VER=570.144
-for c in ga102 ga103 ga104 ga106 ga107 ad102 ad103 ad104 ad106 ad107; do
-  for f in booter_load bootloader; do
-    # распаковать $SRC/$c/gsp/$f-$VER.bin[.zst|.xz] в firmware/nvidia/$c/$f-$VER.bin
-  done
-done
-# общий образ: $SRC/ga102/gsp/gsp-$VER.bin -> firmware/nvidia/gsp-$VER.bin
-```
-
-Рядом с прошивками уместно положить `LICENCE.nvidia` из того же пакета
-linux-firmware. Сами `.bin` в git не коммитим (см. `.gitignore`).
+Файлы 570.144 уже лежат в дереве (~61 МБ) — взяты из пакета linux-firmware
+(`nvidia/<chip>/gsp/*-570.144.bin`, рядом `LICENCE.nvidia`). В linux-firmware
+per-chip образы есть только у ga102 и ad102; остальные чипы поколения
+(ga103-ga107, ad103-ad107) используют те же booter_load/bootloader своего
+поколения — файлы просто разложены по каталогам чипов, как их ищет драйвер.

@@ -6,10 +6,7 @@
 *.iso
 *.hdd
 *.img
-# NVIDIA GSP firmware payload: place the files locally (see osdata/README.md),
-# they are too large to commit.
-/osdata/firmware/nvidia/*.bin
-/osdata/firmware/nvidia/*/*.bin
+# NVIDIA GSP firmware 570.144 лежит в git (osdata/firmware/nvidia/), см. osdata/README.md.
 # userprogs binaries: built into osdata/bin by `make -C userprogs`
 /osdata/bin/*
 !/osdata/bin/.gitkeep
