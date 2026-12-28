@@ -5,3 +5,8 @@
 /iso_root
 *.iso
 *.hdd
+*.img
+# NVIDIA GSP firmware payload: place the files locally (see osdata/README.md),
+# they are too large to commit.
+/osdata/firmware/nvidia/*.bin
+/osdata/firmware/nvidia/*/*.bin

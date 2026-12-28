@@ -127,6 +127,30 @@ struct drm_fb *drm_fb_create(struct drm_device *dev, uint32_t w, uint32_t h,
     return fb;
 }
 
+struct drm_fb *drm_fb_create_device(struct drm_device *dev, uint32_t w,
+                                    uint32_t h, uint32_t bpp, uint32_t pitch,
+                                    uint64_t phys, void *virt, bool primary)
+{
+    if (!dev || w == 0 || h == 0 || pitch == 0 || !virt)
+        return NULL;
+    struct drm_fb *fb = (struct drm_fb *)calloc(1, sizeof(*fb));
+    if (!fb)
+        return NULL;
+    fb->width = w;
+    fb->height = h;
+    fb->bpp = bpp;
+    fb->pitch = pitch;
+    fb->size = (uint64_t)pitch * h;
+    fb->phys = phys;
+    fb->virt = virt;
+    fb->is_primary = primary;
+    fb->device_backed = true;
+    fb->id = dev->next_fb_id++;
+    fb->next = dev->fbs;
+    dev->fbs = fb;
+    return fb;
+}
+
 int drm_fb_destroy(struct drm_device *dev, uint32_t fb_id)
 {
     if (!dev)

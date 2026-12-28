@@ -12,6 +12,8 @@
 #include <services/partservice.h>
 #include <process/process.h>
 #include <elf/elf.h>
+#include <drv/nvidia.h>
+#include <mm/malloc.h>
 #include <string.h>
 
 extern uint64_t get_avalible_display_count(void);
@@ -338,6 +340,512 @@ static void cmd_exec(const char *arg)
                         (unsigned long long)pr->pid, path);
 }
 
+/* ========================================================================= */
+/*                 NVIDIA: состояние, GSP, мониторы, копировщик              */
+/* ========================================================================= */
+
+static void gpu_log_line(const char *line)
+{
+    if (line)
+        all_displays_kprint("gpu: %s\n\r", line);
+}
+
+static void gpu_card_line(struct nvidia_card *card)
+{
+    const char *name = nvidia_chip_name(card->chip.chipset);
+    device_t *d = card->dev;
+    all_displays_kprint("  %s%s (0x%03x rev %u) %02x:%02x.%x BAR0 0x%llx "
+                        "память %s%s\n\r",
+                        name ? name : "неизвестный чип", "", card->chip.chipset,
+                        card->chip.revision, d ? d->bus_num : 0,
+                        d ? d->slot : 0, d ? d->func : 0,
+                        (unsigned long long)card->bar0,
+                        card->memory_decode ? "вкл" : "выкл",
+                        nvidia_gsp_booted() ? ", GSP запущен" : "");
+}
+
+static void gpu_falcon_line(const char *name, const struct nvidia_falcon_regs *r)
+{
+    struct nvidia_falcon_state f =
+        nvidia_decode_falcon(r->cpuctl, r->riscv_cpuctl);
+    all_displays_kprint("  %s: CPUCTL %08x, RISC-V %08x, MBOX %08x %08x, OS %08x\n\r",
+                        name, r->cpuctl, r->riscv_cpuctl, r->mailbox0,
+                        r->mailbox1, r->os);
+    all_displays_kprint("    Falcon %s, RISC-V %s%s\n\r",
+                        !f.falcon_readable ? "не отвечает"
+                        : f.halted          ? "остановлен"
+                                            : "не остановлен",
+                        !f.riscv_readable ? "не отвечает"
+                        : f.riscv_active  ? "включён"
+                                          : "выключен",
+                        f.riscv_halted ? ", стоит" : "");
+}
+
+static void gpu_state(struct nvidia_card *card)
+{
+    struct nvidia_state_regs r = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&r);
+    if (!s.gfw_readable)
+        all_displays_kprint("  загрузка карты (GFW): регистр закрыт, маска %08x\n\r",
+                            r.gfw_mask);
+    else
+        all_displays_kprint("  загрузка карты (GFW): %s, шаг %02x\n\r",
+                            s.gfw_done ? "завершена" : "идёт", s.gfw_progress);
+    all_displays_kprint("  этап 3 загрузки: %08x\n\r", r.boot_stage_3);
+    all_displays_kprint("  видеопамять: %u МиБ, доступно %u МиБ%s\n\r",
+                        s.vidmem_mb, s.usable_mb, s.ecc ? ", ECC" : "");
+    all_displays_kprint("  %sдисплейный блок, предохранитель %08x\n\r",
+                        s.display_present ? "" : "нет, ", r.display_fuse);
+    if (s.vga_workspace_valid)
+        all_displays_kprint("  рабочая область VGA: 0x%llx\n\r",
+                            (unsigned long long)s.vga_workspace);
+    else
+        all_displays_kprint("  рабочая область VGA: нет, регистр %08x\n\r",
+                            r.vga_workspace);
+    if (s.wpr2_set)
+        all_displays_kprint("  WPR2: 0x%llx - 0x%llx\n\r",
+                            (unsigned long long)s.wpr2_lo,
+                            (unsigned long long)s.wpr2_hi);
+    else
+        all_displays_kprint("  WPR2: не настроена, %08x %08x\n\r", r.wpr2_lo,
+                            r.wpr2_hi);
+    gpu_falcon_line("GSP", &r.gsp);
+    gpu_falcon_line("SEC2", &r.sec2);
+}
+
+static void gpu_fwsec_plan_print(struct nvidia_card *card,
+                                 const uint8_t *rom, uint32_t len,
+                                 const struct nvidia_rom_layout *layout)
+{
+    struct nvidia_fwsec_info f = nvidia_find_fwsec(rom, len, layout);
+    if (!f.found) {
+        all_displays_kprint("  FWSEC: %s\n\r",
+                            f.problem ? f.problem : "не найден");
+        return;
+    }
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
+    uint64_t vga = nvidia_vga_workspace_base(fb_size, &s);
+    struct nvidia_fwsec_plan p = nvidia_plan_fwsec(
+        rom, len, &f, nvidia_read_gsp_fuse(card, f.ucode_id), fb_size, vga);
+    all_displays_kprint("  FWSEC: ucode %u, образ %u+%u байт, подпись %u\n\r",
+                        f.ucode_id, f.imem_size, f.dmem_size,
+                        f.signature_count);
+    if (!p.ok) {
+        all_displays_kprint("  план FWSEC: %s\n\r",
+                            p.problem ? p.problem : "не сложился");
+        return;
+    }
+    all_displays_kprint("  план: fuse %u, подпись #%u, FRTS 0x%llx (%llu байт)\n\r",
+                        p.fuse_version, p.signature_index,
+                        (unsigned long long)p.frts_addr,
+                        (unsigned long long)p.frts_size);
+}
+
+static void gpu_vbios(struct nvidia_card *card)
+{
+    const uint32_t ROM_CAP = 0x100000;
+    uint8_t *rom = (uint8_t *)malloc(ROM_CAP);
+    if (!rom) {
+        all_displays_kprint("  не хватило памяти под VBIOS\n\r");
+        return;
+    }
+    struct nvidia_rom_layout layout;
+    uint32_t len = nvidia_read_vbios_ex(card, rom, ROM_CAP, &layout);
+    all_displays_kprint("  прочитано 0x%x байт\n\r", len);
+    if (layout.problem)
+        all_displays_kprint("  ROM: %s\n\r", layout.problem);
+    for (int i = 0; i < layout.count; ++i) {
+        const struct nvidia_rom_image *im = &layout.images[i];
+        all_displays_kprint("  образ %d: 0x%x, 0x%x байт, %s\n\r", i, im->offset,
+                            im->size, nvidia_image_type_name(im->type));
+    }
+    if (len)
+        gpu_fwsec_plan_print(card, rom, len, &layout);
+    free(rom);
+}
+
+static void gpu_fwsec_yes(struct nvidia_card *card)
+{
+    const uint32_t ROM_CAP = 0x100000;
+    uint8_t *rom = (uint8_t *)malloc(ROM_CAP);
+    if (!rom) {
+        all_displays_kprint("  не хватило памяти под VBIOS\n\r");
+        return;
+    }
+    struct nvidia_rom_layout layout;
+    uint32_t len = nvidia_read_vbios_ex(card, rom, ROM_CAP, &layout);
+    struct nvidia_fwsec_info f = nvidia_find_fwsec(rom, len, &layout);
+    if (!f.found) {
+        all_displays_kprint("  FWSEC: %s\n\r",
+                            f.problem ? f.problem : "не найден");
+        free(rom);
+        return;
+    }
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
+    uint64_t vga = nvidia_vga_workspace_base(fb_size, &s);
+    struct nvidia_fwsec_plan p = nvidia_plan_fwsec(
+        rom, len, &f, nvidia_read_gsp_fuse(card, f.ucode_id), fb_size, vga);
+    if (!p.ok) {
+        all_displays_kprint("  план FWSEC: %s\n\r",
+                            p.problem ? p.problem : "не сложился");
+        free(rom);
+        return;
+    }
+    uint32_t total = f.imem_size + f.dmem_size;
+    uint8_t *image = (uint8_t *)malloc(total);
+    if (!image) {
+        all_displays_kprint("  не хватило памяти под код FWSEC\n\r");
+        free(rom);
+        return;
+    }
+    nvidia_build_fwsec_image(rom, &f, &p, image);
+    free(rom);
+    struct nvidia_fwsec_run r = nvidia_run_fwsec(card, &f, &p, image, gpu_log_line);
+    free(image);
+    if (r.ok) {
+        all_displays_kprint("  FWSEC готов: MBOX0 %08x, WPR2 0x%x..0x%x\n\r",
+                            r.mailbox0, r.wpr2_lo, r.wpr2_hi);
+    } else {
+        all_displays_kprint("  FWSEC не отработал: %s (MBOX0 %08x, ошибка FRTS %u)\n\r",
+                            r.problem ? r.problem : "?", r.mailbox0,
+                            r.frts_error);
+    }
+}
+
+static void gpu_chip_lower(const struct nvidia_card *card, char *dst, size_t cap)
+{
+    const char *name = nvidia_chip_name(card->chip.chipset);
+    size_t k = 0;
+    if (name)
+        for (; name[k] && k + 1 < cap; ++k) {
+            char c = name[k];
+            dst[k] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+    dst[k] = 0;
+}
+
+static void gpu_range(const char *name, const struct nvidia_fb_range *r)
+{
+    all_displays_kprint("  %-10s 0x%llx .. 0x%llx (%llu МиБ)\n\r", name,
+                        (unsigned long long)r->start,
+                        (unsigned long long)r->end,
+                        (unsigned long long)((r->end - r->start) >> 20));
+}
+
+static void gpu_layout(struct nvidia_card *card)
+{
+    char chip_low[32];
+    gpu_chip_lower(card, chip_low, sizeof(chip_low));
+    char path[128];
+    const char *pre = "firmware/nvidia/";
+    const char *mid = "/bootloader-570.144.bin";
+    size_t k = 0;
+    for (const char *c = pre; *c; ++c)
+        path[k++] = *c;
+    for (const char *c = chip_low; *c; ++c)
+        path[k++] = *c;
+    for (const char *c = mid; *c; ++c)
+        path[k++] = *c;
+    path[k] = 0;
+    uint64_t bl_size = 0;
+    uint8_t *bl = nvidia_fw_load(path, &bl_size);
+    int gsp_fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
+    if (!bl || gsp_fd < 0) {
+        all_displays_kprint("  файлы прошивки не найдены на ESP\n\r");
+        if (bl)
+            free(bl);
+        return;
+    }
+    struct vfs_stat gst;
+    memset(&gst, 0, sizeof(gst));
+    struct nvidia_riscv_info v = nvidia_parse_bootloader(bl, bl_size);
+    struct nvidia_elf_section fw;
+    bool fw_ok = vfs_fstat(gsp_fd, &gst) == 0 &&
+                 nvidia_find_elf_section_fd(gsp_fd, gst.size, ".fwimage", &fw);
+    if (v.problem || !fw_ok) {
+        all_displays_kprint("  файлы прошивки не разобрались\n\r");
+        vfs_close(gsp_fd);
+        free(bl);
+        return;
+    }
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
+    if (fb_size < (1ull << 30)) {
+        all_displays_kprint("  размер памяти не прочитан\n\r");
+        vfs_close(gsp_fd);
+        free(bl);
+        return;
+    }
+    struct nvidia_fb_layout l = nvidia_compute_fb_layout(
+        fb_size, nvidia_vga_workspace_base(fb_size, &s), v.data_size, fw.size);
+    all_displays_kprint("  раскладка видеопамяти для GSP, карта не трогается\n\r");
+    gpu_range("VGA", &l.vga);
+    gpu_range("FRTS", &l.frts);
+    gpu_range("загрузчик", &l.boot);
+    gpu_range("образ", &l.elf);
+    gpu_range("куча WPR", &l.wpr_heap);
+    gpu_range("WPR2", &l.wpr2);
+    gpu_range("куча", &l.non_wpr_heap);
+    struct nvidia_radix3_sizes r = nvidia_radix3_sizes(fw.size);
+    all_displays_kprint("    страниц образа 0x%llx, уровень 2: 0x%llx, уровень 1: 0x%llx\n\r",
+                        (unsigned long long)r.data_pages,
+                        (unsigned long long)r.level2_pages,
+                        (unsigned long long)r.level1_pages);
+    struct nvidia_state_regs regs2 = nvidia_read_state_regs(card);
+    struct nvidia_card_state now = nvidia_decode_state(&regs2);
+    if (now.wpr2_set)
+        all_displays_kprint("  WPR2 на карте %s с FRTS\n\r",
+                            now.wpr2_lo == l.frts.start ? "совпадает" : "НЕ совпадает");
+    else
+        all_displays_kprint("  WPR2 на карте ещё нет\n\r");
+    vfs_close(gsp_fd);
+    free(bl);
+}
+
+static void gpu_save_log_file(const char *path, const uint8_t *data, uint64_t size)
+{
+    if (!data || !size)
+        return;
+    int fd = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    uint64_t done = 0;
+    while (done < size) {
+        size_t chunk = size - done > 65536 ? 65536 : (size_t)(size - done);
+        ssize_t n = vfs_write(fd, data + done, chunk);
+        if (n <= 0)
+            break;
+        done += (uint64_t)n;
+    }
+    vfs_close(fd);
+}
+
+static void gpu_save_gsp_logs(void)
+{
+    struct nvidia_gsp_logs l = nvidia_gsp_logs();
+    if (!l.init || !l.size)
+        return;
+    gpu_save_log_file("/gsp-loginit.bin", l.init, l.size);
+    gpu_save_log_file("/gsp-logintr.bin", l.intr, l.size);
+    gpu_save_log_file("/gsp-logrm.bin", l.rm, l.size);
+    all_displays_kprint("  журналы GSP: /gsp-loginit.bin /gsp-logintr.bin /gsp-logrm.bin\n\r");
+}
+
+static void gpu_gsp(struct nvidia_card *card, bool go)
+{
+    if (!go) {
+        int fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
+        if (fd >= 0)
+            vfs_close(fd);
+        all_displays_kprint("  запуск: gpu gsp yes\n\r");
+        return;
+    }
+    const char *problem = nvidia_gsp_bring_up(card, gpu_log_line);
+    if (problem) {
+        all_displays_kprint("  GSP не запустился: %s\n\r", problem);
+        gpu_save_gsp_logs();
+        return;
+    }
+    all_displays_kprint("  GSP запущен, смотрю 10 секунд\n\r");
+    nvidia_gsp_watch(gpu_log_line);
+    gpu_save_gsp_logs();
+}
+
+static void gpu_output_line(const struct nvidia_gsp_output *o)
+{
+    all_displays_kprint("  выход 0x%04x: %s, разъём 0x%02x%s%s%s\n\r",
+                        o->display_id,
+                        o->display_port ? "DisplayPort" : "HDMI/DVI",
+                        o->connector, o->connected ? ", подключён" : ", пусто",
+                        o->lit_by_vbios ? ", зажжён прошивкой" : "",
+                        o->head >= 0 ? ", головка занята" : "");
+    if (!o->connected)
+        return;
+    if (o->edid_read)
+        all_displays_kprint("    монитор %s, режим %ux%u\n\r",
+                            o->name[0] ? o->name : "без имени", o->width,
+                            o->height);
+    else
+        all_displays_kprint("    EDID не прочитался\n\r");
+}
+
+static void gpu_outputs(struct nvidia_card *card)
+{
+    struct nvidia_gsp_display d = nvidia_gsp_display(card, gpu_log_line);
+    if (d.problem)
+        all_displays_kprint("  опрос не удался: %s\n\r", d.problem);
+    all_displays_kprint("  головок %u, маска %02x, выходов %d, подключены %04x\n\r",
+                        d.heads, d.head_mask, d.count, d.connected);
+    for (int i = 0; i < d.count; ++i)
+        gpu_output_line(&d.outputs[i]);
+    if (!d.problem)
+        gpu_log_line("опрос выходов закончен");
+}
+
+static void gpu_second(struct nvidia_card *card)
+{
+    if (!nvidia_gsp_booted()) {
+        const char *problem = nvidia_gsp_bring_up(card, gpu_log_line);
+        if (problem) {
+            all_displays_kprint("  GSP не поднялся: %s\n\r", problem);
+            return;
+        }
+    }
+    struct nvidia_second_screen s = nvidia_gsp_second_screen(card, gpu_log_line);
+    if (s.ok) {
+        gpu_log_line("итог: второй монитор включён");
+        all_displays_kprint("  второй экран %ux%u\n\r", s.width, s.height);
+    } else {
+        gpu_log_line("итог: второй монитор не включился");
+        if (s.problem)
+            gpu_log_line(s.problem);
+    }
+    gpu_save_gsp_logs();
+    nvidia_gsp_watch(gpu_log_line);
+    gpu_save_gsp_logs();
+}
+
+static void gpu_engines(struct nvidia_card *card)
+{
+    static struct nvidia_fifo_engine list[64];
+    const char *problem = NULL;
+    int n = nvidia_gsp_engines(card, list, 64, &problem, gpu_log_line);
+    for (int i = 0; i < n; ++i) {
+        const struct nvidia_fifo_engine *e = &list[i];
+        all_displays_kprint("  %s:", e->name[0] ? e->name : "?");
+        for (int d = 0; d < NVIDIA_FIFO_ENGINE_DATA; ++d)
+            all_displays_kprint(" %x", e->data[d]);
+        all_displays_kprint(" pbdma");
+        for (uint32_t p = 0; p < e->pbdmas; ++p)
+            all_displays_kprint(" %x", e->pbdma[p]);
+        all_displays_kprint("\n\r");
+    }
+    if (problem)
+        gpu_log_line(problem);
+    else if (!n)
+        gpu_log_line("таблица движков пустая");
+}
+
+static void gpu_chan(struct nvidia_card *card)
+{
+    struct nvidia_chan_test r = nvidia_gsp_channel_test(card, gpu_log_line);
+    if (r.ok)
+        all_displays_kprint("  итог: канал живой (chid %u, runlist %u, %u мс)\n\r",
+                            r.chid, r.runlist, r.ms);
+    else
+        all_displays_kprint("  итог: канал не заработал: %s\n\r",
+                            r.problem ? r.problem : "?");
+}
+
+static void gpu_ce(struct nvidia_card *card, const char *tok2)
+{
+    if (tok2 && (strcmp(tok2, "on") == 0 || strcmp(tok2, "off") == 0)) {
+        const char *err = nvidia_ce_set_present(strcmp(tok2, "on") == 0);
+        if (err)
+            all_displays_kprint("  %s\n\r", err);
+        else
+            all_displays_kprint("  кадр идёт через %s\n\r",
+                                nvidia_ce_present_on() ? "копировщик" : "BAR1");
+        return;
+    }
+    struct nvidia_ce_test r = nvidia_gsp_copy_test(card, gpu_log_line);
+    if (r.ok)
+        all_displays_kprint("  итог: копировщик работает (процессор %u мс %u МБ/с, "
+                            "копировщик %u мс %u МБ/с), включить: gpu ce on\n\r",
+                            r.cpu_ms, r.cpu_mbs, r.ce_ms, r.ce_mbs);
+    else
+        all_displays_kprint("  итог: копировщик не заработал: %s\n\r",
+                            r.problem ? r.problem : "?");
+}
+
+static void gpu_token(const char **cursor, char *tok, size_t cap)
+{
+    const char *p = *cursor;
+    while (*p == ' ')
+        ++p;
+    size_t k = 0;
+    while (*p && *p != ' ' && k + 1 < cap)
+        tok[k++] = *p++;
+    tok[k] = 0;
+    while (*p && *p != ' ')
+        ++p;
+    *cursor = p;
+}
+
+static void cmd_gpu(const char *arg)
+{
+    char tok1[32], tok2[32];
+    const char *cur = arg ? arg : "";
+    gpu_token(&cur, tok1, sizeof(tok1));
+    gpu_token(&cur, tok2, sizeof(tok2));
+
+    int n = nvidia_card_count();
+    if (!n) {
+        all_displays_kprint("Видеокарт NVIDIA на шине нет\n\r");
+        return;
+    }
+    bool state = strcmp(tok1, "state") == 0;
+    bool vbios = strcmp(tok1, "vbios") == 0;
+    bool layout = strcmp(tok1, "layout") == 0;
+    bool fwsec = strcmp(tok1, "fwsec") == 0;
+    bool gsp = strcmp(tok1, "gsp") == 0;
+    bool gsp_go = gsp && strcmp(tok2, "yes") == 0;
+    bool outputs = strcmp(tok1, "outputs") == 0;
+    bool second = strcmp(tok1, "second") == 0 && strcmp(tok2, "yes") == 0;
+    bool engines = strcmp(tok1, "engines") == 0;
+    bool chan = strcmp(tok1, "chan") == 0;
+    bool ce = strcmp(tok1, "ce") == 0;
+    bool cursor = strcmp(tok1, "cursor") == 0;
+
+    if (fwsec && strcmp(tok2, "yes") != 0) {
+        all_displays_kprint("gpu fwsec пишет в карту и может погасить экран. "
+                            "Запуск: gpu fwsec yes\n\r");
+        return;
+    }
+    if (strcmp(tok1, "second") == 0 && strcmp(tok2, "yes") != 0) {
+        all_displays_kprint("gpu second пишет в карту. Запуск: gpu second yes\n\r");
+        return;
+    }
+
+    for (int i = 0; i < n; ++i) {
+        struct nvidia_card *card = nvidia_card_get(i);
+        if (!card)
+            continue;
+        gpu_card_line(card);
+        if (!card->mmio_ok)
+            continue;
+        if (state)
+            gpu_state(card);
+        if (vbios)
+            gpu_vbios(card);
+        if (layout)
+            gpu_layout(card);
+        if (fwsec && strcmp(tok2, "yes") == 0)
+            gpu_fwsec_yes(card);
+        if (gsp)
+            gpu_gsp(card, gsp_go);
+        if (outputs)
+            gpu_outputs(card);
+        if (second)
+            gpu_second(card);
+        if (engines)
+            gpu_engines(card);
+        if (chan)
+            gpu_chan(card);
+        if (ce)
+            gpu_ce(card, tok2);
+        if (cursor) {
+            const char *cerr = nvidia_disp_cursor_enable(gpu_log_line);
+            gpu_log_line(cerr ? cerr : "аппаратный курсор включён");
+        }
+    }
+}
+
 static void execute_command(const char *cmd) {
     /* Пропуск начальных пробелов */
     while (*cmd == ' ') cmd++;
@@ -371,6 +879,7 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  parts [disk] - List partitions (MBR/GPT)\n\r");
         all_displays_kprint("  ps           - List processes\n\r");
         all_displays_kprint("  exec <path>  - Run ELF userspace program\n\r");
+        all_displays_kprint("  gpu [state|vbios|layout|fwsec yes|gsp yes|outputs|second yes|engines|chan|ce|cursor] - NVIDIA/GSP\n\r");
     } else if (str_starts_with(cmd, "ps")) {
         cmd_ps();
     } else if (str_starts_with(cmd, "exec")) {
@@ -408,6 +917,10 @@ static void execute_command(const char *cmd) {
             all_displays_kprint("pwd: (%d)\n\r", err);
         else
             all_displays_kprint("%s\n\r", cwd);
+    } else if (str_starts_with(cmd, "gpu")) {
+        const char *arg = cmd + 3;
+        while (*arg == ' ') arg++;
+        cmd_gpu(arg);
     } else {
         all_displays_kprint("Unknown command: %s (type 'help' for commands)\n\r", cmd);
     }

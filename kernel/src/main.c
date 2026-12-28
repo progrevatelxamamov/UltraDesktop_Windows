@@ -521,6 +521,11 @@ void kmain(void) {
     nvidia_driver_register();
     klog_loginfo("Drivers successfully registered!\n\r");
 
+    /* GSP поднимается в отдельном потоке: прошивки читаются с ESP, FWSEC и
+       загрузка GSP могут занять секунды, экран трогать нельзя. */
+    if (nvidia_card_count() > 0)
+        sched_spawn(nvidia_gsp_autoboot_thread, NULL, 0);
+
     klog_loginfo("Inoutserivce starting...\n\r");
     inout_init();
     inout_set_screen_bounds(framebuffer_request.response->framebuffers[0]->width, framebuffer_request.response->framebuffers[0]->height);

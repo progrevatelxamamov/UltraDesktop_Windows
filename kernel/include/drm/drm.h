@@ -157,6 +157,9 @@ int drm_add_mode(struct drm_device *dev, int connector,
 int drm_add_crtc(struct drm_device *dev);
 struct drm_fb *drm_fb_create(struct drm_device *dev, uint32_t w, uint32_t h,
                              uint32_t bpp);
+struct drm_fb *drm_fb_create_device(struct drm_device *dev, uint32_t w,
+                                    uint32_t h, uint32_t bpp, uint32_t pitch,
+                                    uint64_t phys, void *virt, bool primary);
 int drm_fb_destroy(struct drm_device *dev, uint32_t fb_id);
 struct drm_fb *drm_fb_get(struct drm_device *dev, uint32_t fb_id);
 struct drm_fb *drm_primary_fb(struct drm_device *dev);

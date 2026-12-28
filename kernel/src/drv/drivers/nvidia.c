@@ -4,7 +4,10 @@
 #include <mm/malloc.h>
 #include <mm/vmm.h>
 #include <mm/pmm.h>
+#include <fs/vfs.h>
+#include <scheduler/scheduler.h>
 #include <memory.h>
+#include <string.h>
 #include <klog.h>
 #include <errno.h>
 
@@ -194,6 +197,79 @@ static uint32_t nv_reg_at(uint64_t bar0, uint32_t off)
     return nv_rd(mmio, off & (uint32_t)(PAGE_SIZE - 1));
 }
 
+uint32_t nvidia_reg_read(uint64_t bar0, uint32_t off)
+{
+    if (!bar0)
+        return 0xFFFFFFFFu;
+    return nv_reg_at(bar0, off);
+}
+
+void nvidia_reg_write(uint64_t bar0, uint32_t off, uint32_t v)
+{
+    if (!bar0)
+        return;
+    uint64_t page = bar0 + (off & ~(PAGE_SIZE - 1));
+    volatile uint8_t *mmio =
+        (volatile uint8_t *)(uintptr_t)vmm_map_mmio(page, PAGE_SIZE, NV_MMIO_FLAGS);
+    if (!mmio)
+        return;
+    *(volatile uint32_t *)(mmio + (off & (uint32_t)(PAGE_SIZE - 1))) = v;
+}
+
+void nvidia_klog_line(const char *line)
+{
+    if (line)
+        klog_loginfo("[nvidia] %s\n\r", line);
+}
+
+// Память под DMA ниже предела: pmm_alloc отдаёт первый попавшийся кусок buddy,
+// а Falcon и GSP-RM местами адресуют системную память 32 битами. Высокие куски
+// не освобождаю сразу, а откладываю в запас: следующий pmm_alloc может дать низкий,
+// а отложенный пригодится, когда попросят блок ровно такого размера под предел выше.
+struct nv_below_stash {
+    uint64_t phys;
+    uint32_t pages;
+};
+
+uint64_t nvidia_alloc_below(uint32_t pages, uint64_t limit)
+{
+    static struct nv_below_stash stash[64];
+    static int stash_count = 0;
+    if (!pages)
+        return 0;
+    for (int i = 0; i < stash_count; ++i) {
+        if (stash[i].pages == pages &&
+            stash[i].phys + (uint64_t)pages * PAGE_SIZE <= limit) {
+            uint64_t phys = stash[i].phys;
+            stash[i] = stash[--stash_count];
+            return phys;
+        }
+    }
+    for (int tries = 0; tries < 128; ++tries) {
+        void *p = pmm_alloc(pages);
+        if (!p)
+            return 0;
+        uint64_t phys = (uint64_t)(uintptr_t)p;
+        if (phys + (uint64_t)pages * PAGE_SIZE <= limit)
+            return phys;
+        if (stash_count < 64) {
+            stash[stash_count].phys = phys;
+            stash[stash_count].pages = pages;
+            ++stash_count;
+        } else {
+            pmm_free(p, pages);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+void nvidia_free_below(uint64_t phys, uint32_t pages)
+{
+    if (phys && pages)
+        pmm_free((void *)(uintptr_t)phys, pages);
+}
+
 struct nvidia_state_regs nvidia_read_state_regs(const struct nvidia_card *card)
 {
     struct nvidia_state_regs r;
@@ -260,6 +336,42 @@ uint32_t nvidia_read_vbios(const struct nvidia_card *card, uint8_t *buf,
             buf[filled + k] = (uint8_t)(v >> (k * 8));
         filled += 4;
     }
+    return filled;
+}
+
+uint32_t nvidia_read_vbios_ex(const struct nvidia_card *card, uint8_t *buf,
+                              uint32_t cap, struct nvidia_rom_layout *layout)
+{
+    if (layout)
+        memset(layout, 0, sizeof(*layout));
+    if (!card || !card->mmio_ok || !buf || cap < 4)
+        return 0;
+    if (cap > NV_ROM_WINDOW)
+        cap = NV_ROM_WINDOW;
+    cap &= ~3u;
+    uint32_t filled = 0;
+    while (filled < cap) {
+        uint32_t chunk = cap - filled;
+        if (chunk > 0x10000u)
+            chunk = 0x10000u;
+        volatile uint8_t *prom = (volatile uint8_t *)(uintptr_t)vmm_map_mmio(
+            card->bar0 + NV_PROM_BASE + filled, chunk, NV_MMIO_FLAGS);
+        if (!prom)
+            break;
+        for (uint32_t i = 0; i < chunk; i += 4) {
+            uint32_t v = nv_rd(prom, i);
+            for (int k = 0; k < 4; k++)
+                buf[filled + i + k] = (uint8_t)(v >> (k * 8));
+        }
+        filled += chunk;
+        if (layout && filled >= NV_ROM_HEADER) {
+            nvidia_walk_rom(buf, filled, layout);
+            if (layout->complete || layout->problem)
+                break;
+        }
+    }
+    if (layout && !layout->problem && filled >= 4)
+        nvidia_walk_rom(buf, filled, layout);
     return filled;
 }
 
@@ -336,13 +448,271 @@ static int nvidia_probe(device_t *dev)
     return 0;
 }
 
+static void nv_lower_copy(char *dst, size_t cap, const char *src)
+{
+    size_t k = 0;
+    for (; src[k] && k + 1 < cap; ++k) {
+        char c = src[k];
+        dst[k] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    dst[k] = 0;
+}
+
+struct drm_fb *nvidia_register_vram_fb(struct drm_device *dev, uint32_t w,
+                                       uint32_t h, uint32_t pitch,
+                                       uint64_t vram_offset, bool wc,
+                                       bool primary)
+{
+    struct nvidia_card *card =
+        dev ? (struct nvidia_card *)dev->driver_data : NULL;
+    if (!dev || !card)
+        return NULL;
+    void *virt = nvidia_vram_map(card, vram_offset, (uint64_t)pitch * h, wc);
+    if (!virt)
+        return NULL;
+    return drm_fb_create_device(dev, w, h, 32, pitch, card->bar1 + vram_offset,
+                                virt, primary);
+}
+
+void nvidia_gsp_register_drm_display(const struct nvidia_card *card,
+                                     const struct nvidia_gsp_display *display)
+{
+    if (!card || !card->drm || !display || display->problem)
+        return;
+    struct drm_device *dev = card->drm;
+    if (dev->connector_count > 0)
+        return;
+    int dp_n = 0, hdmi_n = 0, other_n = 0;
+    for (int i = 0; i < display->count; ++i) {
+        const struct nvidia_gsp_output *o = &display->outputs[i];
+        char name[16];
+        const char *kind;
+        int num;
+        if (o->display_port) {
+            kind = "DP";
+            num = ++dp_n;
+        } else if (o->protocol == 1 || o->protocol == 2 || o->protocol == 5) {
+            kind = "HDMI";
+            num = ++hdmi_n;
+        } else {
+            kind = "Other";
+            num = ++other_n;
+        }
+        size_t k = 0;
+        for (const char *c = kind; *c && k < sizeof(name) - 3; ++c)
+            name[k++] = *c;
+        name[k++] = '-';
+        name[k++] = (char)('0' + num);
+        name[k] = 0;
+        int conn = drm_add_connector(dev, name, o->connected);
+        if (conn < 0)
+            continue;
+        dev->connectors[conn].crtc_mask = (o->head == 0) ? 1u : 2u;
+        if (o->timing.valid) {
+            struct drm_mode_info mode;
+            memset(&mode, 0, sizeof(mode));
+            const struct nvidia_display_timing *t = &o->timing;
+            mode.width = t->width;
+            mode.height = t->height;
+            mode.hdisplay = t->width;
+            mode.hsync_start = t->width + t->h_front;
+            mode.hsync_end = t->width + t->h_front + t->h_sync;
+            mode.htotal = t->width + t->h_blank;
+            mode.vdisplay = t->height;
+            mode.vsync_start = t->height + t->v_front;
+            mode.vsync_end = t->height + t->v_front + t->v_sync;
+            mode.vtotal = t->height + t->v_blank;
+            mode.clock = t->hz / 1000;
+            uint64_t total = (uint64_t)mode.htotal * mode.vtotal;
+            mode.refresh = total ? t->hz / (uint32_t)total : 0;
+            if (t->hsync_negative)
+                mode.flags |= 0x2;
+            if (t->vsync_negative)
+                mode.flags |= 0x4;
+            drm_add_mode(dev, conn, &mode);
+        }
+    }
+}
+
+static const char *nv_run_fwsec_step(const struct nvidia_card *card,
+                                     const struct nvidia_fb_layout *layout,
+                                     uint64_t fb_size, nvidia_log_fn log)
+{
+    const uint32_t ROM_CAP = 0x100000;
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    if (s.wpr2_set && s.wpr2_lo == layout->frts.start)
+        return NULL;
+    uint8_t *rom = (uint8_t *)malloc(ROM_CAP);
+    if (!rom)
+        return "нет памяти под VBIOS";
+    struct nvidia_rom_layout rl;
+    uint32_t len = nvidia_read_vbios_ex(card, rom, ROM_CAP, &rl);
+    struct nvidia_fwsec_info f = nvidia_find_fwsec(rom, len, &rl);
+    uint64_t vga_base = nvidia_vga_workspace_base(fb_size, &s);
+    struct nvidia_fwsec_plan p =
+        nvidia_plan_fwsec(rom, len, &f,
+                          f.found ? nvidia_read_gsp_fuse(card, f.ucode_id) : 0,
+                          fb_size, vga_base);
+    if (!p.ok) {
+        free(rom);
+        return p.problem ? p.problem : "план FWSEC не сложился";
+    }
+    uint32_t total = f.imem_size + f.dmem_size;
+    uint8_t *image = (uint8_t *)malloc(total);
+    if (!image) {
+        free(rom);
+        return "нет памяти под код FWSEC";
+    }
+    nvidia_build_fwsec_image(rom, &f, &p, image);
+    free(rom);
+    struct nvidia_fwsec_run r = nvidia_run_fwsec(card, &f, &p, image, log);
+    free(image);
+    if (!r.ok)
+        return r.problem ? r.problem : "FWSEC не отработал";
+    regs = nvidia_read_state_regs(card);
+    s = nvidia_decode_state(&regs);
+    if (!s.wpr2_set || s.wpr2_lo != layout->frts.start)
+        return "WPR2 нет или она не на месте, GSP не запускаю";
+    return NULL;
+}
+
+const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
+                                nvidia_log_fn log)
+{
+    if (!card)
+        return "нет карты";
+    if (!nvidia_driver_supports_chip(card->chip.chipset))
+        return "Эта видеокарта старше RTX 40, драйвер её пока не поднимает";
+    if (!card->mmio_ok)
+        return "карта не отвечает";
+    if (nvidia_gsp_booted())
+        return NULL;
+    if (nvidia_gsp_already_running(card))
+        return "GSP уже запущен, нужно выключить компьютер";
+
+    const char *chipname = nvidia_chip_name(card->chip.chipset);
+    if (!chipname)
+        return "чип неизвестен, прошивки нет";
+    char chip_low[32];
+    nv_lower_copy(chip_low, sizeof(chip_low), chipname);
+
+    char relpath[128];
+    const char *suffixes[2] = {"/booter_load-570.144.bin",
+                               "/bootloader-570.144.bin"};
+    uint8_t *bufs[2] = {NULL, NULL};
+    uint64_t sizes[2] = {0, 0};
+    const char *pre = "firmware/nvidia/";
+    for (int i = 0; i < 2; ++i) {
+        size_t k = 0;
+        for (const char *c = pre; *c; ++c)
+            relpath[k++] = *c;
+        for (const char *c = chip_low; *c; ++c)
+            relpath[k++] = *c;
+        for (const char *c = suffixes[i]; *c; ++c)
+            relpath[k++] = *c;
+        relpath[k] = 0;
+        bufs[i] = nvidia_fw_load(relpath, &sizes[i]);
+        if (!bufs[i]) {
+            if (bufs[0])
+                free(bufs[0]);
+            return "Прошивка не готова: нужны файлы в firmware/nvidia";
+        }
+    }
+
+    int gsp_fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
+    if (gsp_fd < 0) {
+        free(bufs[0]);
+        free(bufs[1]);
+        return "Прошивка не готова: нет gsp-570.144.bin";
+    }
+    struct vfs_stat gst;
+    memset(&gst, 0, sizeof(gst));
+    if (vfs_fstat(gsp_fd, &gst) != 0) {
+        vfs_close(gsp_fd);
+        free(bufs[0]);
+        free(bufs[1]);
+        return "gsp-570.144.bin не читается";
+    }
+
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
+    struct nvidia_riscv_info rv =
+        nvidia_parse_bootloader(bufs[1], sizes[1]);
+    struct nvidia_elf_section fw;
+    bool fw_ok = nvidia_find_elf_section_fd(gsp_fd, gst.size, ".fwimage", &fw);
+    if (rv.problem || !fw_ok || fb_size < (1ull << 30)) {
+        vfs_close(gsp_fd);
+        free(bufs[0]);
+        free(bufs[1]);
+        return "файлы или память карты не разобрались";
+    }
+    struct nvidia_fb_layout layout =
+        nvidia_compute_fb_layout(fb_size,
+                                 nvidia_vga_workspace_base(fb_size, &s),
+                                 rv.data_size, fw.size);
+    const char *problem = nvidia_gsp_prepare(card, gsp_fd, gst.size, bufs[0],
+                                             sizes[0], bufs[1], sizes[1],
+                                             &layout);
+    vfs_close(gsp_fd);
+    free(bufs[0]);
+    free(bufs[1]);
+    if (problem)
+        return problem;
+
+    nvidia_gsp_early_setup(card);
+    problem = nv_run_fwsec_step(card, &layout, fb_size, log);
+    if (problem)
+        return problem;
+
+    struct nvidia_gsp_run r = nvidia_gsp_boot(card, log);
+    if (!r.ok)
+        return r.problem ? r.problem : "GSP не запустился";
+    nvidia_gsp_keep_draining();
+
+    struct nvidia_gsp_display display = nvidia_gsp_display(card, log);
+    nvidia_gsp_register_drm_display(card, &display);
+    return display.problem;
+}
+
+void nvidia_gsp_autoboot_thread(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < nvidia_card_count(); ++i) {
+        struct nvidia_card *card = nvidia_card_get(i);
+        if (!card || !card->mmio_ok)
+            continue;
+        const char *problem =
+            nvidia_gsp_bring_up(card, nvidia_klog_line);
+        if (problem) {
+            klog_loginfo("[nvidia] GSP: %s\n\r", problem);
+            continue;
+        }
+        klog_loginfo("[nvidia] GSP bring-up finished\n\r");
+        /* Как gpuBringUp в ЫвакОС: следом попытка второго монитора. Нет тёмного
+           выхода — просто одна строка в журнал, не ошибка загрузки. */
+        struct nvidia_second_screen second =
+            nvidia_gsp_second_screen(card, nvidia_klog_line);
+        if (second.ok)
+            klog_loginfo("[nvidia] второй монитор %ux%u\n\r", second.width,
+                         second.height);
+        else if (second.problem)
+            klog_loginfo("[nvidia] второй монитор: %s\n\r", second.problem);
+    }
+    sched_thread_exit();
+}
+
 static int nvidia_drm_set_mode(struct drm_device *dev, int crtc,
                                const struct drm_mode_info *mode)
 {
-    (void)dev;
+    struct nvidia_card *card =
+        dev ? (struct nvidia_card *)dev->driver_data : NULL;
     (void)crtc;
     (void)mode;
-    return -ENODEV;
+    if (!card || !nvidia_gsp_booted())
+        return -ENODEV;
+    return 0;
 }
 
 static const struct drm_driver_ops nvidia_drm_ops = {
