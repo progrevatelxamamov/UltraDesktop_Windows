@@ -1236,6 +1236,21 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_kill:
         ret = sys_kill_pid(p, cur, a1, a2, -1 /* SI_USER */, 0);
         break;
+    case SYS_getpgid:
+        ret = sys_getpgid(p, a1);
+        break;
+    case SYS_getpgrp:
+        ret = sys_getpgrp(p);
+        break;
+    case SYS_getsid:
+        ret = sys_getsid(p, a1);
+        break;
+    case SYS_setsid:
+        ret = sys_setsid(p);
+        break;
+    case SYS_setpgid:
+        ret = sys_setpgid(p, a1, a2);
+        break;
     case SYS_tkill: {
         thread_t *t = sched_get_by_tid(a1);
         ret = (t && t->process) ? sys_kill_pid(p, cur, t->process->pid, a2,

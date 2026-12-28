@@ -575,6 +575,8 @@ struct process *process_create(struct process *parent)
     if (parent) {
         p->parent = parent;
         p->ppid = parent->pid;
+        p->pgid = parent->pgid;
+        p->sid = parent->sid;
         p->cred = parent->cred;
         memcpy(p->cwd, parent->cwd, sizeof(p->cwd));
         p->child_next = parent->children;
@@ -646,8 +648,13 @@ struct process *process_by_pid(uint64_t pid)
 
 void process_set_pid(struct process *p, uint64_t pid)
 {
-    if (p)
+    if (p) {
         p->pid = pid;
+        if (p->pgid == 0)
+            p->pgid = pid;
+        if (p->sid == 0)
+            p->sid = pid;
+    }
 }
 
 void process_list_foreach(void (*cb)(struct process *p, void *ctx), void *ctx)
@@ -1237,6 +1244,8 @@ struct process *process_find_child(struct process *parent, uint64_t pid)
 struct wait_trace_scan_ctx {
     struct process *parent;
     int options;
+    bool pgid_mode;
+    uint64_t want_pgid;
     struct process *found;
     int signo_stopped;
     bool any_traced;
@@ -1248,6 +1257,8 @@ static void wait_trace_scan_cb(struct process *x, void *vctx)
     if (!x || !ctx->parent || x == ctx->parent || ctx->found)
         return;
     if (x->ptrace_tracer != ctx->parent->pid)
+        return;
+    if (ctx->pgid_mode && x->pgid != ctx->want_pgid)
         return;
     ctx->any_traced = true;
     if (x->exited) {
@@ -1265,7 +1276,12 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
                           int *stop_out)
 {
     struct process *c = NULL;
-    const bool any = (pid == 0 || pid == (uint64_t)-1);
+    const bool any_all = (pid == (uint64_t)-1);
+    const bool pgid_mode = !any_all && (pid == 0 || (int64_t)pid < 0);
+    const uint64_t want_pgid = pgid_mode
+        ? (pid == 0 ? (parent ? parent->pgid : 0) : (uint64_t)(-(int64_t)pid))
+        : 0;
+    const bool any = any_all || pgid_mode;
     int signo_stopped = 0;
     if (sig_out)
         *sig_out = 0;
@@ -1274,6 +1290,8 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
     if (any) {
         for (struct process *ch = parent ? parent->children : NULL; ch;
              ch = ch->child_next) {
+            if (pgid_mode && ch->pgid != want_pgid)
+                continue;
             if (ch->exited) {
                 c = ch;
                 break;
@@ -1288,6 +1306,8 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
             struct wait_trace_scan_ctx tctx;
             tctx.parent = parent;
             tctx.options = options;
+            tctx.pgid_mode = pgid_mode;
+            tctx.want_pgid = want_pgid;
             tctx.found = NULL;
             tctx.signo_stopped = 0;
             tctx.any_traced = false;
@@ -1299,8 +1319,18 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
                 return 0;
             }
         }
-        if (!c && parent && parent->children)
-            return 0;
+        if (!c && parent) {
+            bool has_child = false;
+            for (struct process *ch = parent->children; ch;
+                 ch = ch->child_next) {
+                if (!pgid_mode || ch->pgid == want_pgid) {
+                    has_child = true;
+                    break;
+                }
+            }
+            if (has_child)
+                return 0;
+        }
     } else {
         c = process_find_child(parent, pid);
         if (!c && parent) {

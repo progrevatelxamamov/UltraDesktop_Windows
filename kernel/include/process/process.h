@@ -133,6 +133,8 @@ struct sig_action {
 struct process {
     uint64_t pid;
     uint64_t ppid;
+    uint64_t pgid; /* группа процессов */
+    uint64_t sid;  /* сессия */
     cred_t cred;
     uint64_t pml4_phys;
     struct page_table *pml4;

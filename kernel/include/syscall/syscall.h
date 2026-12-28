@@ -176,6 +176,11 @@ struct syscall_regs {
 #define SYS_exit            60
 #define SYS_wait4           61
 #define SYS_kill            62
+#define SYS_setpgid         109
+#define SYS_getpgrp         111
+#define SYS_setsid          112
+#define SYS_getpgid         121
+#define SYS_getsid          124
 #define SYS_uname           63
 #define SYS_fcntl           72
 #define SYS_ftruncate       77
@@ -346,6 +351,11 @@ int64_t sys_rt_sigtimedwait(struct process *p, thread_t *cur, uint64_t set_addr,
                             uint64_t sigsetsize);
 int64_t sys_rt_sigqueueinfo(struct process *p, uint64_t pid, uint64_t signo,
                             uint64_t info_addr);
+int64_t sys_getpgid(struct process *p, uint64_t pid);
+int64_t sys_getpgrp(struct process *p);
+int64_t sys_getsid(struct process *p, uint64_t pid);
+int64_t sys_setsid(struct process *p);
+int64_t sys_setpgid(struct process *p, uint64_t pid, uint64_t pgid);
 int64_t sys_kill_pid(struct process *p, thread_t *cur, uint64_t pid,
                      uint64_t signo, int si_code, uint64_t si_value);
 int64_t sys_sigaltstack(struct process *p, uint64_t ss_addr, uint64_t oss_addr);

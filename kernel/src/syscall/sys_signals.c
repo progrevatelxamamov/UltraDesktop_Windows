@@ -731,12 +731,33 @@ struct kill_all_ctx {
     uint64_t si_value;
     uint32_t uid;
     uint32_t spid;
+    uint64_t pgid;
+    bool group_mode;
+    bool any;
 };
 
 static void kill_all_cb(struct process *proc, void *vctx)
 {
     struct kill_all_ctx *ctx = (struct kill_all_ctx *)vctx;
-    if (!proc || proc == ctx->self || proc->pid <= 1 || proc->exited)
+    if (!proc || proc->exited)
+        return;
+    if (ctx->group_mode) {
+        if (proc->pgid != ctx->pgid)
+            return;
+        ctx->any = true;
+        if (ctx->signo == 0)
+            return;
+        if (ctx->signo == 9 && proc != ctx->self) {
+            proc->sig_pending |= sig_bit(9);
+            mark_exited_by_signal(proc, 9);
+            sched_terminate_process_threads(proc);
+            return;
+        }
+        signal_send_to_process(proc, (int)ctx->signo, ctx->si_code,
+                               ctx->si_value, ctx->uid, ctx->spid);
+        return;
+    }
+    if (proc == ctx->self || proc->pid <= 1)
         return;
     if (ctx->signo != 0)
         signal_send_to_process(proc, (int)ctx->signo, ctx->si_code,
@@ -753,8 +774,21 @@ int64_t sys_kill_pid(struct process *p, thread_t *cur, uint64_t pid,
         return -EINVAL;
     if ((int64_t)pid > 0) {
         target = process_by_pid(pid);
-    } else if ((int64_t)pid == 0) {
-        target = p; /* групп сигналов нет: только свой процесс */
+    } else if ((int64_t)pid == 0 || (int64_t)pid < -1) {
+        /* группа процессов: pid==0 - своя группа, pid<-1 - группа -pid */
+        struct kill_all_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.self = p;
+        ctx.signo = signo;
+        ctx.si_code = si_code;
+        ctx.si_value = si_value;
+        ctx.uid = sender_uid;
+        ctx.spid = sender_pid;
+        ctx.group_mode = true;
+        ctx.pgid = (int64_t)pid == 0 ? (p ? p->pgid : 0)
+                                     : (uint64_t)(-(int64_t)pid);
+        process_list_foreach(kill_all_cb, &ctx);
+        return ctx.any ? 0 : -ESRCH;
     } else if ((int64_t)pid == -1) {
         /* Всем процессам, кроме инициатора и init-контекста pid 0/1. */
         struct kill_all_ctx ctx;
@@ -785,6 +819,89 @@ int64_t sys_kill_pid(struct process *p, thread_t *cur, uint64_t pid,
     signal_send_to_process(target, (int)signo, si_code, si_value, sender_uid,
                            sender_pid);
     (void)cur;
+    return 0;
+}
+
+struct pgid_exists_ctx {
+    uint64_t pgid;
+    uint64_t sid;
+    bool found;
+};
+
+static void pgid_exists_cb(struct process *proc, void *vctx)
+{
+    struct pgid_exists_ctx *ctx = (struct pgid_exists_ctx *)vctx;
+    if (proc && !proc->exited && proc->pgid == ctx->pgid &&
+        proc->sid == ctx->sid)
+        ctx->found = true;
+}
+
+int64_t sys_getpgid(struct process *p, uint64_t pid)
+{
+    struct process *t;
+    if (!p)
+        return -EINVAL;
+    if (pid == 0)
+        return (int64_t)p->pgid;
+    t = process_by_pid(pid);
+    if (!t || t->exited)
+        return -ESRCH;
+    return (int64_t)t->pgid;
+}
+
+int64_t sys_getpgrp(struct process *p)
+{
+    return p ? (int64_t)p->pgid : -EINVAL;
+}
+
+int64_t sys_getsid(struct process *p, uint64_t pid)
+{
+    struct process *t;
+    if (!p)
+        return -EINVAL;
+    if (pid == 0)
+        return (int64_t)p->sid;
+    t = process_by_pid(pid);
+    if (!t || t->exited)
+        return -ESRCH;
+    return (int64_t)t->sid;
+}
+
+int64_t sys_setsid(struct process *p)
+{
+    if (!p)
+        return -EINVAL;
+    if (p->pid == p->pgid)
+        return -EPERM; /* уже лидер группы процессов */
+    p->sid = p->pid;
+    p->pgid = p->pid;
+    return (int64_t)p->pid;
+}
+
+int64_t sys_setpgid(struct process *p, uint64_t pid, uint64_t pgid)
+{
+    struct process *t;
+    uint64_t newpgid;
+    if (!p)
+        return -EINVAL;
+    t = pid == 0 ? p : process_by_pid(pid);
+    if (!t || t->exited)
+        return -ESRCH;
+    if (t != p && t->ppid != p->pid)
+        return -EPERM;
+    if (t->pid == t->sid)
+        return -EPERM; /* лидер сессии */
+    newpgid = pgid == 0 ? t->pid : pgid;
+    if (newpgid != t->pid) {
+        struct pgid_exists_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.pgid = newpgid;
+        ctx.sid = t->sid;
+        process_list_foreach(pgid_exists_cb, &ctx);
+        if (!ctx.found)
+            return -EPERM;
+    }
+    t->pgid = newpgid;
     return 0;
 }
 
