@@ -10,6 +10,8 @@
 #include <net/ping.h>
 #include <fs/vfs.h>
 #include <services/partservice.h>
+#include <process/process.h>
+#include <elf/elf.h>
 #include <string.h>
 
 extern uint64_t get_avalible_display_count(void);
@@ -256,6 +258,84 @@ static void cmd_parts(const char *arg)
     }
 }
 
+
+static void ps_cb(struct process *pr, void *ctx)
+{
+    (void)ctx;
+    all_displays_kprint("pid=%llu ppid=%llu uid=%u threads=%d exit=%d %s\n\r",
+                        (unsigned long long)pr->pid,
+                        (unsigned long long)pr->ppid,
+                        pr->cred.euid, pr->thread_count,
+                        pr->exited ? pr->exit_code : -99,
+                        pr->exepath[0] ? pr->exepath : "(kernel)");
+}
+
+static void cmd_ps(void)
+{
+    all_displays_kprint("PID PPID UID THREADS STATE NAME\n\r");
+    process_list_foreach(ps_cb, NULL);
+    all_displays_kprint("threads total: %u\n\r",
+                        (unsigned int)sched_get_thread_count());
+}
+
+static void cmd_exec(const char *arg)
+{
+    if (!arg || !*arg) {
+        all_displays_kprint("Usage: exec <path> [args...]\n\r");
+        return;
+    }
+    char pathbuf[512];
+    strncpy(pathbuf, arg, sizeof(pathbuf) - 1);
+    pathbuf[sizeof(pathbuf) - 1] = 0;
+    char *argv[32];
+    char storage[512];
+    int argc = 0;
+    char *p = storage;
+    char *src = pathbuf;
+    while (*src && argc < 32) {
+        while (*src == ' ')
+            src++;
+        if (!*src)
+            break;
+        char *start = src;
+        while (*src && *src != ' ')
+            src++;
+        size_t len = (size_t)(src - start);
+        if (p + len + 1 >= storage + sizeof(storage))
+            break;
+        memcpy(p, start, len);
+        p[len] = 0;
+        argv[argc++] = p;
+        p += len + 1;
+    }
+    argv[argc] = NULL;
+    if (argc == 0) {
+        all_displays_kprint("exec: empty command\n\r");
+        return;
+    }
+    struct process *pr = process_create(NULL);
+    if (!pr) {
+        all_displays_kprint("exec: no memory for process\n\r");
+        return;
+    }
+    process_setup_stdio(pr);
+    char *envp[] = { NULL };
+    const char *path = argv[0];
+    if (path[0] != '/') {
+        char cwd[256];
+        if (vfs_getcwd(cwd, sizeof(cwd)) == 0)
+            strcpy(pr->cwd, cwd);
+    }
+    int r = elf_exec(pr, path, argv, envp);
+    if (r != 0) {
+        all_displays_kprint("exec: %s failed (%d)\n\r", path, r);
+        process_exit(pr, 127);
+        return;
+    }
+    all_displays_kprint("exec: started pid=%llu %s\n\r",
+                        (unsigned long long)pr->pid, path);
+}
+
 static void execute_command(const char *cmd) {
     /* Пропуск начальных пробелов */
     while (*cmd == ' ') cmd++;
@@ -287,6 +367,14 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  cd <path>    - Change directory\n\r");
         all_displays_kprint("  pwd          - Print working directory\n\r");
         all_displays_kprint("  parts [disk] - List partitions (MBR/GPT)\n\r");
+        all_displays_kprint("  ps           - List processes\n\r");
+        all_displays_kprint("  exec <path>  - Run ELF userspace program\n\r");
+    } else if (str_starts_with(cmd, "ps")) {
+        cmd_ps();
+    } else if (str_starts_with(cmd, "exec")) {
+        const char *arg = cmd + 4;
+        while (*arg == ' ') arg++;
+        cmd_exec(arg);
     } else if (str_starts_with(cmd, "ls")) {
         const char *arg = cmd + 2;
         while (*arg == ' ') arg++;

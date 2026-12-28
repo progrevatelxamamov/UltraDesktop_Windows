@@ -29,6 +29,8 @@
 #include <scheduler/scheduler.h>
 #include <process/process.h>
 #include <syscall/syscall.h>
+#include <drm/drm.h>
+#include <drv/nvidia.h>
 #include <services/irqservice.h>
 #include <services/diskservice.h>
 #include <fs/vfs.h>
@@ -516,6 +518,7 @@ void kmain(void) {
     register_driver(&g_ahci_driver);
     register_driver(&g_nvme_driver);
     rtl8168_driver_register();
+    nvidia_driver_register();
     klog_loginfo("Drivers successfully registered!\n\r");
 
     klog_loginfo("Inoutserivce starting...\n\r");
@@ -555,6 +558,9 @@ void kmain(void) {
     klog_loginfo("VFS starting...\n\r");
     vfs_init();
     klog_loginfo("VFS successfully started!\n\r");
+
+    drm_init();
+    drm_register_simplefb();
 
     klog_loginfo("System is booted!\n\r");
 
