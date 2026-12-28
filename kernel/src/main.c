@@ -29,6 +29,7 @@
 #include <scheduler/scheduler.h>
 #include <services/irqservice.h>
 #include <services/diskservice.h>
+#include <fs/vfs.h>
 #include <services/inoutservice.h>
 #include <services/inoutservice.h>
 #include <services/netservice.h>
@@ -527,6 +528,10 @@ void kmain(void) {
     klog_loginfo("Drivers init starting...\n\r");
     drvm_init();
     klog_loginfo("Drivers init successfully started!\n\r");
+
+    klog_loginfo("VFS starting...\n\r");
+    vfs_init();
+    klog_loginfo("VFS successfully started!\n\r");
 
     klog_loginfo("System is booted!\n\r");
 

@@ -8,6 +8,8 @@
 #include <services/globaltimeservice.h>
 #include <scheduler/scheduler.h>
 #include <net/ping.h>
+#include <fs/vfs.h>
+#include <string.h>
 
 extern uint64_t get_avalible_display_count(void);
 extern struct limine_framebuffer_request dump_of_framebuffer_request;
@@ -133,6 +135,69 @@ static inline bool str_starts_with(const char *str, const char *prefix) {
     return true;
 }
 
+static int ls_filldir(void *ctx, const char *name, unsigned int name_len,
+                        vfs_ino_t ino, uint32_t type, uint64_t pos)
+{
+    (void)ctx;
+    (void)ino;
+    (void)pos;
+    all_displays_kprint("  %.*s%s\n\r", (int)name_len, name,
+                      type == DT_DIR ? "/" : "");
+    return 0;
+}
+
+static void cmd_ls(const char *path)
+{
+    if (!path || !*path)
+        path = ".";
+    int fd = vfs_open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0) {
+        all_displays_kprint("ls: cannot open %s (%d)\n\r", path, fd);
+        return;
+    }
+    int err = vfs_iterate(fd, NULL, ls_filldir);
+    if (err)
+        all_displays_kprint("ls: %s (%d)\n\r", path, err);
+    vfs_close(fd);
+}
+
+static void cmd_cat(const char *path)
+{
+    int fd = vfs_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        all_displays_kprint("cat: cannot open %s (%d)\n\r", path, fd);
+        return;
+    }
+    char buf[256];
+    ssize_t n;
+    while ((n = vfs_read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n')
+                all_displays_kprint("\n\r");
+            else if (c == '\r')
+                continue;
+            else if ((c >= 32 && c <= 126) || c == '\t')
+                all_displays_kprint("%c", c);
+            else
+                all_displays_kprint(".");
+        }
+    }
+    if (n < 0)
+        all_displays_kprint("cat: read error %s (%d)\n\r", path, (int)n);
+    else
+        all_displays_kprint("\n\r");
+    vfs_close(fd);
+}
+
+static void mount_print_cb(const char *source, const char *target,
+                           const char *fstype, uint32_t flags, void *ctx)
+{
+    (void)ctx;
+    all_displays_kprint("%s on %s type %s (%s)\n\r", source, target, fstype,
+                      (flags & VFS_RDONLY) ? "ro" : "rw");
+}
+
 /* Диспетчер команд */
 static void execute_command(const char *cmd) {
     /* Пропуск начальных пробелов */
@@ -159,6 +224,38 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  ping <host>  - Send ICMP echo packets (supports IP, domains)\n\r");
         all_displays_kprint("  time         - Show current date and time (RTC / UTC)\n\r");
         all_displays_kprint("  help         - Show this help message\n\r");
+        all_displays_kprint("  ls [path]    - List directory (default: current)\n\r");
+        all_displays_kprint("  cat <path>   - Print file contents\n\r");
+        all_displays_kprint("  mount        - List mounted filesystems\n\r");
+        all_displays_kprint("  cd <path>    - Change directory\n\r");
+        all_displays_kprint("  pwd          - Print working directory\n\r");
+    } else if (str_starts_with(cmd, "ls")) {
+        const char *arg = cmd + 2;
+        while (*arg == ' ') arg++;
+        cmd_ls(arg);
+    } else if (str_starts_with(cmd, "cat")) {
+        const char *arg = cmd + 3;
+        while (*arg == ' ') arg++;
+        if (*arg == '\0')
+            all_displays_kprint("Usage: cat <path>\n\r");
+        else
+            cmd_cat(arg);
+    } else if (str_starts_with(cmd, "mount")) {
+        vfs_mount_list(mount_print_cb, NULL);
+    } else if (str_starts_with(cmd, "cd")) {
+        const char *arg = cmd + 2;
+        while (*arg == ' ') arg++;
+        if (*arg == '\0') arg = "/";
+        int err = vfs_chdir(arg);
+        if (err)
+            all_displays_kprint("cd: %s (%d)\n\r", arg, err);
+    } else if (str_starts_with(cmd, "pwd")) {
+        char cwd[256];
+        int err = vfs_getcwd(cwd, sizeof(cwd));
+        if (err)
+            all_displays_kprint("pwd: (%d)\n\r", err);
+        else
+            all_displays_kprint("%s\n\r", cwd);
     } else {
         all_displays_kprint("Unknown command: %s (type 'help' for commands)\n\r", cmd);
     }

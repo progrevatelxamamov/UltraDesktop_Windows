@@ -6,6 +6,9 @@
 
 void *calloc(size_t nmemb, size_t size);
 void *realloc(void *ptr, size_t size);
+int atoi(const char *s);
+long atol(const char *s);
+int abs(int v);
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 
 #endif

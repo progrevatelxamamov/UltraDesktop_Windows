@@ -1,5 +1,6 @@
 #include <stb.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -79,7 +80,7 @@ char *strcat(char *dest, const char *src) {
     return ptr;
 }
 
-const char* strchr(const char* str, int c) {
+const char *strchr(const char *str, int c) {
     while (*str != '\0') {
         if (*str == (char)c) {
             return str;
@@ -114,4 +115,101 @@ char *strstr(const char *haystack, const char *needle) {
     }
 
     return NULL;
+}
+char *strncat(char *dest, const char *src, size_t n) {
+    char *ptr = dest;
+    while (*dest != '\0') dest++;
+    while (n && *src != '\0') {
+        *dest = *src;
+        dest++;
+        src++;
+        n--;
+    }
+    *dest = '\0';
+    return ptr;
+}
+
+char *strrchr(const char *str, int c) {
+    const char *last = NULL;
+    while (*str != '\0') {
+        if (*str == (char)c) last = str;
+        str++;
+    }
+    if (c == '\0') return (char *)str;
+    return (char *)last;
+}
+
+void *memchr(const void *s, int c, size_t n) {
+    const unsigned char *p = s;
+    while (n--) {
+        if (*p == (unsigned char)c) return (void *)p;
+        p++;
+    }
+    return NULL;
+}
+
+char *strdup(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *p = malloc(len);
+    if (!p) return NULL;
+    memcpy(p, s, len);
+    return p;
+}
+
+char *strtok(char *str, const char *delim) {
+    static char *save = NULL;
+    char *s = str ? str : save;
+    if (!s) return NULL;
+    while (*s && strchr(delim, *s)) s++;
+    if (!*s) {
+        save = s;
+        return NULL;
+    }
+    char *tok = s;
+    while (*s && !strchr(delim, *s)) s++;
+    if (*s) {
+        *s = '\0';
+        save = s + 1;
+    } else {
+        save = s;
+    }
+    return tok;
+}
+
+static int ct_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
+int atoi(const char *s) {
+    int r = 0;
+    int neg = 0;
+    while (ct_is_space(*s)) s++;
+    if (*s == '-' || *s == '+') {
+        neg = (*s == '-');
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        r = r * 10 + (*s - '0');
+        s++;
+    }
+    return neg ? -r : r;
+}
+
+long atol(const char *s) {
+    long r = 0;
+    int neg = 0;
+    while (ct_is_space(*s)) s++;
+    if (*s == '-' || *s == '+') {
+        neg = (*s == '-');
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        r = r * 10 + (*s - '0');
+        s++;
+    }
+    return neg ? -r : r;
+}
+
+int abs(int v) {
+    return v < 0 ? -v : v;
 }
