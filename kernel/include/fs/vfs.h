@@ -163,6 +163,8 @@ struct file_operations {
                   uint64_t *new_pos);
     int (*iterate)(struct vfs_file *file, void *ctx, vfs_filldir_t filldir);
     int (*fsync)(struct vfs_file *file);
+    /* Готовность к poll(2)/epoll: биты Linux POLLIN/POLLOUT/POLLERR/POLLHUP. */
+    unsigned (*poll)(struct vfs_file *file, unsigned events);
 };
 
 struct super_operations {

@@ -16,7 +16,18 @@ LDLIBS  ?= -lrt
 
 OUTDIR  := ../osdata/bin
 
-PROGS := hello udsh cat ls date env shmtest socktest sigtest unixtest
+PROGS := hello udsh sh cat ls date env shmtest socktest sigtest unixtest
+
+# udx11 - мост X11 -> /dev/window: нужен комплект X11 (заголовки и либы
+# x11/xdamage/xtst/xfixes/xext). Подключается только если pkg-config их видит:
+#   make -C userprogs                                   # системный /usr
+#   make -C userprogs X11_PREFIX=/tmp/x11/root/usr      # наша сборка в префиксе
+X11_PREFIX ?= /usr
+PKG_CONFIG ?= pkg-config
+UDX11_PC := $(shell PKG_CONFIG_PATH="$(X11_PREFIX)/lib/pkgconfig:$(X11_PREFIX)/share/pkgconfig" $(PKG_CONFIG) --exists x11 xdamage xtst xfixes xext 2>/dev/null && echo ok)
+ifeq ($(UDX11_PC),ok)
+PROGS += udx11
+endif
 
 .PHONY: all clean smoke
 all: $(addprefix $(OUTDIR)/,$(PROGS))
@@ -24,6 +35,10 @@ all: $(addprefix $(OUTDIR)/,$(PROGS))
 $(OUTDIR)/% : %.c
 	mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+$(OUTDIR)/udx11 : udx11.c
+	mkdir -p $(OUTDIR)
+	$(CC) $(CFLAGS) -I$(X11_PREFIX)/include $< -o $@ -L$(X11_PREFIX)/lib -lX11 -lXdamage -lXtst -lXfixes -lXext $(LDLIBS)
 
 clean:
 	rm -f $(addprefix $(OUTDIR)/,$(PROGS))
@@ -36,6 +51,7 @@ smoke: all
 	$(OUTDIR)/ls . | head -n 3
 	echo "smoke-line" | $(OUTDIR)/cat
 	printf 'echo hi-from-udsh\nexit\n' | $(OUTDIR)/udsh
+	$(OUTDIR)/sh -c "echo hi-from-sh"
 	$(OUTDIR)/shmtest
 	$(OUTDIR)/socktest
 	$(OUTDIR)/sigtest

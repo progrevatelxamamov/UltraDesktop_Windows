@@ -11,6 +11,7 @@
  *   UDW_TITLE { type, len } + UTF-8                 заголовок окна
  *   UDW_CLOSE { type }                              программа закрывает окно сама
  *   UDW_BLANK { type }                              прежний кадр больше не показывать
+ *   UDW_CURSOR { type, kind }                       вид указателя над окном (UDW_CUR_*)
  */
 #ifndef GFX_UDWIN_H
 #define GFX_UDWIN_H
@@ -24,7 +25,20 @@ enum {
     UDW_FRAME = 2,
     UDW_TITLE = 3,
     UDW_CLOSE = 4,
-    UDW_BLANK = 5
+    UDW_BLANK = 5,
+    UDW_CURSOR = 6
+};
+
+/* Виды указателя (как CursorKind рабочего стола); мост X11 шлёт сюда. */
+enum {
+    UDW_CUR_ARROW = 0,
+    UDW_CUR_TEXT = 1,
+    UDW_CUR_HAND = 2,
+    UDW_CUR_EW = 3,
+    UDW_CUR_NS = 4,
+    UDW_CUR_NWSE = 5,
+    UDW_CUR_NESW = 6,
+    UDW_CUR_MOVE = 7
 };
 
 enum { UDW_F_DECOR = 1, UDW_F_TOPMOST = 2, UDW_F_NOSHADOW = 4 };
@@ -33,6 +47,7 @@ struct udw_open { uint32_t type, width, height, flags; };
 struct udw_frame { uint32_t type, width, height, stride; };
 struct udw_title { uint32_t type, len; };
 struct udw_close { uint32_t type; };
+struct udw_cursor { uint32_t type, kind; };
 
 enum {
     UDW_EV_MOTION = 1,   /* x, y в клиентских координатах */

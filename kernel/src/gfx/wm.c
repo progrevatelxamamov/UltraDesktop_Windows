@@ -1224,7 +1224,8 @@ static void draw_window(ud_painter_t *p, ud_window_t *w)
     }
 }
 
-static const char *cursor_bits[12] = {
+/* Формы указателя 12x12, как UDW_CUR_* в udwin.h (мост X11 шлёт вид окну). */
+static const char *cursor_arrow[12] = {
     "X...........",
     "XX..........",
     "X.X.........",
@@ -1238,15 +1239,158 @@ static const char *cursor_bits[12] = {
     "XX..X.......",
     "X....X......"
 };
+static const char *cursor_text[12] = {
+    "XXXXXXXXXXXX",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    ".....XX.....",
+    "XXXXXXXXXXXX"
+};
+static const char *cursor_hand[12] = {
+    "....XX......",
+    "...XXXX.....",
+    "...XXXX.....",
+    "...XXXX.X...",
+    ".XXXXXXXXX..",
+    ".XXXXXXXXX..",
+    ".XXXXXXXX...",
+    "..XXXXXX....",
+    "..XXXX......",
+    "...XX.......",
+    "............",
+    "............"
+};
+static const char *cursor_ew[12] = {
+    "............",
+    "............",
+    "............",
+    "....XXXX....",
+    ".X..XXXX..X.",
+    "XX..XXXX..XX",
+    "XXXXX..XXXXX",
+    "XX..XXXX..XX",
+    ".X..XXXX..X.",
+    "....XXXX....",
+    "............",
+    "............"
+};
+static const char *cursor_ns[12] = {
+    ".....XX.....",
+    "....XXXX....",
+    "....XXXX....",
+    ".....XX.....",
+    "............",
+    "XXXXXXXXXXXX",
+    "............",
+    ".....XX.....",
+    "....XXXX....",
+    "....XXXX....",
+    ".....XX.....",
+    "............"
+};
+static const char *cursor_nwse[12] = {
+    "X...........",
+    "XX....XX....",
+    "X.X...XX....",
+    "..XX..XX....",
+    "...XXXX.....",
+    "....XX......",
+    "....XX..XX..",
+    "....XX..XX..",
+    "...XXXX.X...",
+    "..XX....XX..",
+    ".XX....XX...",
+    "X......XX..."
+};
+static const char *cursor_nesw[12] = {
+    "...........X",
+    "....XX....XX",
+    "....XX...X.X",
+    "....XX..XX..",
+    ".....XXXX...",
+    "......XX....",
+    "..XX..XX....",
+    "..XX..XX....",
+    "...X.XXXX...",
+    "..XX....XX..",
+    "...XX....XX.",
+    "...XX......X"
+};
+static const char *cursor_move[12] = {
+    ".....XX.....",
+    ".....XX.....",
+    ".X...XX...X.",
+    "..X..XX..X..",
+    "...XXXXXX...",
+    "XXXXXXXXXXXX",
+    "...XXXXXX...",
+    "..X..XX..X..",
+    ".X...XX...X.",
+    ".....XX.....",
+    ".....XX.....",
+    "............"
+};
+
+static const char *const *cursor_shape(uint8_t kind)
+{
+    switch (kind) {
+    case 1: return cursor_text;
+    case 2: return cursor_hand;
+    case 3: return cursor_ew;
+    case 4: return cursor_ns;
+    case 5: return cursor_nwse;
+    case 6: return cursor_nesw;
+    case 7: return cursor_move;
+    default: return cursor_arrow;
+    }
+}
+
+/* Вид указателя: у верхнего окна под курсором (клиентского - его UDW_CUR_*). */
+static uint8_t cursor_kind_at(int mx, int my)
+{
+    int k;
+    for (k = g_wm.n - 1; k >= 0; k--) {
+        ud_window_t *w = g_wm.order[k];
+        ud_rect f;
+        if (!shown(w))
+            continue;
+        f = w->frame;
+        if (mx >= f.x && mx < f.x + f.w && my >= f.y && my < f.y + f.h) {
+            return w->frame_driven ? w->client_cursor : 0;
+        }
+    }
+    return 0;
+}
+
+void udwm_set_client_cursor(ud_window_t *win, uint8_t kind)
+{
+    if (!win)
+        return;
+    if (kind > 7)
+        kind = 0;
+    if (win->client_cursor == kind)
+        return;
+    win->client_cursor = kind;
+    if (g_wm.sw_cursor && g_wm.cursor_rect_valid)
+        udwm_damage(g_wm.cursor_rect);
+}
 
 static void draw_cursor(ud_painter_t *p)
 {
     int cx = g_wm.mx;
     int cy = g_wm.my;
     int x, y;
+    const char *const *bits = cursor_shape(cursor_kind_at(cx, cy));
     for (y = 0; y < 12; y++) {
         for (x = 0; x < 12; x++) {
-            if (cursor_bits[y][x] == 'X') {
+            if (bits[y][x] == 'X') {
                 ud_blend_pixel(p, cx + x, cy + y, UD_RGBA(255, 255, 255, 255));
                 ud_blend_pixel(p, cx + x + 1, cy + y, UD_RGBA(0, 0, 0, 160));
                 ud_blend_pixel(p, cx + x, cy + y + 1, UD_RGBA(0, 0, 0, 160));

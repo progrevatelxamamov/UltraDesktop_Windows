@@ -205,6 +205,7 @@ struct ud_window {
     /* Окно программы Linux (/dev/window): кадры пишет клиент. */
     bool frame_driven;
     void *client_ctx;
+    uint8_t client_cursor; /* UDW_CUR_*: вид указателя над окном */
 
     int id;
     uint64_t last_focus_ms;
@@ -294,6 +295,10 @@ void udwin_conn_close(struct udw_conn *conn);
 long udwin_dev_read(struct vfs_file *file, void *buf, size_t count);
 long udwin_dev_write(struct vfs_file *file, const void *buf, size_t count);
 int udwin_dev_release(struct vfs_file *file);
+/* poll(): POLLIN пока очередь событий не пуста; POLLOUT всегда (write не блокируется). */
+unsigned udwin_dev_poll(struct vfs_file *file, unsigned events);
+/* Вид указателя над клиентским окном (UDW_CUR_*). */
+void udwm_set_client_cursor(ud_window_t *win, uint8_t kind);
 
 /* Демо менеджера для kterm: `gfx demo`. */
 void udgfx_demo(void);

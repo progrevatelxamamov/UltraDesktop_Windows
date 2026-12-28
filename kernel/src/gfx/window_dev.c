@@ -203,6 +203,7 @@ static int header_size_for(uint32_t type)
     case UDW_FRAME:
         return 16;
     case UDW_TITLE:
+    case UDW_CURSOR:
         return 8;
     case UDW_CLOSE:
     case UDW_BLANK:
@@ -281,6 +282,10 @@ static void conn_on_header(struct udw_conn *conn)
         conn->body_left = conn->tlen;
         if (conn->tlen == 0)
             conn_finish_title(conn);
+    } else if (type == UDW_CURSOR) {
+        conn->body_left = 0;
+        if (conn->win)
+            udwm_set_client_cursor(conn->win, (uint8_t)rd32le(conn->hdr + 4));
     } else {
         conn->body_left = 0;
     }
@@ -472,6 +477,21 @@ long udwin_dev_write(struct vfs_file *file, const void *buf, size_t count)
         return -ENOMEM;
     udwin_conn_feed(conn, (const uint8_t *)buf, count);
     return (long)count;
+}
+
+/* POLLIN пока есть события к программе; POLLOUT всегда: write копирует в
+ * поверхность и никогда не блокируется. Значения Linux POLLIN/POLLOUT. */
+unsigned udwin_dev_poll(struct vfs_file *file, unsigned events)
+{
+    struct udw_conn *conn;
+    unsigned rev = 0x0004u; /* POLLOUT */
+    (void)events;
+    conn = udwin_conn_for_file(file);
+    if (!conn)
+        return 0x0008u; /* POLLERR */
+    if (conn->en > 0)
+        rev |= 0x0001u; /* POLLIN */
+    return rev;
 }
 
 int udwin_dev_release(struct vfs_file *file)

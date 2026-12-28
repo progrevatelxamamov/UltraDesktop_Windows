@@ -937,8 +937,11 @@ static short fd_poll_raw(struct process *p, int fd, short want, bool *bad)
         return 0;
     }
     switch (ofd->kind) {
-    case OFD_KIND_MEMFD:
     case OFD_KIND_VFS:
+        if (ofd->file && ofd->file->f_op && ofd->file->f_op->poll)
+            return (short)ofd->file->f_op->poll(ofd->file, (unsigned)want);
+        return LPOLLIN | LPOLLOUT;
+    case OFD_KIND_MEMFD:
     case OFD_KIND_FB:
     case OFD_KIND_DRM:
         return LPOLLIN | LPOLLOUT;

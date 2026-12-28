@@ -864,6 +864,7 @@ static const struct file_operations devfs_window_fops = {
     .read = udwin_dev_read,
     .write = udwin_dev_write,
     .release = udwin_dev_release,
+    .poll = udwin_dev_poll,
 };
 
 static int devfs_statfs(struct vfs_super *sb, struct vfs_statfs *st)
