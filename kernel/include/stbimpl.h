@@ -1,0 +1,7 @@
+#ifndef STBIMPL_H
+#define STBIMPL_H
+
+#define STB_SPRINTF_IMPLEMENTATION
+#define STB_SPRINTF_NOFLOAT
+
+#endif

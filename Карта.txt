@@ -1,0 +1,68 @@
+1. Цели
+    1.1 Создать операционную систему (далее ОС) для использования простыми людьми
+    1.2 Сделать современные протоколы, чтобы запускать ELF x64 программы
+
+2. План инициализации/создания компонентов
+    2.1 PMM (Physical memory manager)
+        Использует bitmap карту
+        ...
+    2.2 VMM (Virtual memory manager)
+        Подкачка
+        Page-fault функции
+        ...
+    2.3 Heap
+        Используем dlmalloc
+        ...
+    2.4 GDT
+        ...
+    2.5 IDT
+        ...
+    2.6 ACPI
+        короче таймер, ioapic и хватит
+        ...
+    2.7 klava ps2
+        через IDT
+        ...
+    2.8 mish ps2
+        ...
+    2.9 Подсистемы
+        LwIP - это нам надооооо
+
+        SSblock (Subsystem block) - диски
+        SSnet (Subsystem net) - lwip
+        SSvideo (Subsystem video) - для видюх
+        SSaudio (Sybsystem audio) - для аудио
+        SSinout (Subsystem input output) - система для обработки клавиатур и прочего подобного
+        ...
+    2.10 drivers
+        встроенны в ядро
+        Xhci, nvme, ahci, intel hda (звук), realtek ethernet, intel видюха
+        ...
+    2.11 Scheduler
+        Планировщичность, с процессами и потоками
+        ...
+    2.12 Syscalls (Linux ABI)
+        ниже описано
+        ...
+    2.13 Process init
+        Ну у него PID 0, он родитель всех
+        Он запускает init.sh из initramfs
+        ...
+    2.14 Processes advenced
+        Ну это вызов у всех драйверов функции create_process
+        ...
+    2.15 Start
+        ну врубаем прерывания и полители
+        ...
+
+3. Syscalls (Linux ABI) - из пункта 2.12
+    3.1 Handler
+        ну .asm файл и перекидывание в функцию ядра с потоко безопасностью
+    
+    3.2 Ultra API
+        свои номера вызовов
+
+        
+
+4. Bootloader
+    Юзаем limine
