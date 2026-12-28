@@ -20,6 +20,7 @@ typedef enum {
 } thread_state_t;
 
 typedef struct thread_struct thread_t;
+struct process;
 
 struct thread_struct {
     uint64_t tid;
@@ -43,6 +44,11 @@ struct thread_struct {
     bool   is_kernel_thread;
     bool   is_userspace;
 
+    struct process *process;
+    uint64_t       fs_base;
+    uint64_t       gs_base;
+    bool           process_detached;
+
     thread_t *ready_next;
     thread_t *ready_prev;
 
@@ -51,11 +57,16 @@ struct thread_struct {
 
 extern thread_t *g_current_thread;
 extern uint64_t  g_switch_rsp;
+extern uint64_t  g_syscall_rsp_current;
 
 void sched_init(void);
 void sched_tick(struct interrupt_frame *frame);
 
 uint64_t sched_spawn(void (*fn)(void *), void *arg, uint32_t priority);
+
+uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rsp,
+                          uint64_t fs_base);
+void sched_terminate_current(void);
 
 void sched_sleep_ms(uint64_t ms);
 
