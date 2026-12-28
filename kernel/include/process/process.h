@@ -40,6 +40,7 @@ struct open_file_desc {
     int kind;
     int drm_index;
     int refcount;
+    uint64_t pos;
 };
 
 typedef struct cred {
@@ -120,7 +121,8 @@ void process_exit(struct process *p, int code);
 void process_on_thread_exit(thread_t *t);
 void process_reap_zombies(void);
 struct process *process_find_child(struct process *parent, uint64_t pid);
-int process_child_wait(struct process *parent, uint64_t pid, int *code_out);
+int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
+                       uint64_t *pid_out);
 void process_free_shell(struct process *p);
 
 #endif

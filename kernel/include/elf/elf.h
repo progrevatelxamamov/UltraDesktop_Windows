@@ -231,4 +231,8 @@ struct elf_loaded_info {
 int elf_exec(struct process *p, const char *path, char *const argv[],
              char *const envp[]);
 
+int elf_load_image(struct process *p, const char *path, char *const argv[],
+                   char *const envp[], uint64_t *entry_out, uint64_t *rsp_out,
+                   uint64_t *fs_base_out);
+
 #endif

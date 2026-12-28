@@ -27,6 +27,8 @@
 #include <services/hal_apic.h>
 #include <services/irqservice.h>
 #include <scheduler/scheduler.h>
+#include <process/process.h>
+#include <syscall/syscall.h>
 #include <services/irqservice.h>
 #include <services/diskservice.h>
 #include <fs/vfs.h>
@@ -456,6 +458,8 @@ void kmain(void) {
 
     klog_loginfo("Scheduler starting...\n\r");
     sched_init();
+    process_init();
+    syscall_init();
     irqservice_set_tick_callback(sched_tick);
     klog_loginfo("Scheduler successfully started!\n\r");
 

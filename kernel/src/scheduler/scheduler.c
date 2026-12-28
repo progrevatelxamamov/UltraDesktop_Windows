@@ -21,7 +21,7 @@ uint64_t  g_switch_rsp     = 0;
 uint64_t  g_syscall_rsp_current = 0;
 
 static uint64_t g_kernel_cr3 = 0;
-static uint8_t  g_boot_syscall_stack[16384];
+static uint8_t  g_boot_syscall_stack[16384] __attribute__((aligned(16)));
 
 static void sched_apply_thread_context(thread_t *t)
 {
@@ -40,6 +40,8 @@ static void sched_apply_thread_context(thread_t *t)
     if (cr3 && read_cr3() != cr3)
         write_cr3(cr3);
     wrmsr(MSR_FS_BASE, t->fs_base);
+    if (t->process)
+        wrmsr(MSR_GS_BASE, t->gs_base);
 }
 
 static thread_t *g_ready_head = NULL;
@@ -261,8 +263,11 @@ void sched_sleep_ms(uint64_t ms) {
     cur->state = THREAD_STATE_SLEEPING;
     sleep_push(cur);
 
-    /* Ждём, пока тик нас не разбудит и не переключит */
-    for (;;) __asm__ volatile("hlt");
+    while (cur->state == THREAD_STATE_SLEEPING) {
+        __asm__ volatile("sti");
+        __asm__ volatile("hlt");
+        __asm__ volatile("cli");
+    }
 }
 
 void sched_yield(void) {

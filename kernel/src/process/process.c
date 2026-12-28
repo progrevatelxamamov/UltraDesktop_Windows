@@ -877,7 +877,8 @@ struct process *process_find_child(struct process *parent, uint64_t pid)
     return NULL;
 }
 
-int process_child_wait(struct process *parent, uint64_t pid, int *code_out)
+int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
+                       uint64_t *pid_out)
 {
     struct process *c = NULL;
     if (pid == 0 || pid == (uint64_t)-1) {
@@ -901,6 +902,8 @@ int process_child_wait(struct process *parent, uint64_t pid, int *code_out)
         return -ECHILD;
     if (code_out)
         *code_out = c->exit_code;
+    if (pid_out)
+        *pid_out = c->pid;
     destroy_contents(c);
     process_free_shell(c);
     return 1;

@@ -1074,8 +1074,9 @@ static int build_stack(struct elf_ctx *ctx, struct loaded_obj *exe,
     return 0;
 }
 
-int elf_exec(struct process *p, const char *path, char *const argv[],
-             char *const envp[])
+int elf_load_image(struct process *p, const char *path, char *const argv[],
+                     char *const envp[], uint64_t *entry_out,
+                     uint64_t *rsp_out, uint64_t *fs_base_out)
 {
     if (!p || !path)
         return -EINVAL;
@@ -1119,13 +1120,28 @@ int elf_exec(struct process *p, const char *path, char *const argv[],
     p->entry = exe->entry;
     p->brk_start = page_up(exe->base + exe->maxva);
     p->brk_cur = p->brk_start;
-    uint64_t tid = sched_spawn_user(p, entry, rsp, ctx.fs_base);
+    klog_loginfo("[elf] loaded %s entry=0x%llx bias=0x%llx objs=%d\n\r",
+                 path, (unsigned long long)entry,
+                 (unsigned long long)exe->base, ctx.nobjs);
+    if (entry_out)
+        *entry_out = entry;
+    if (rsp_out)
+        *rsp_out = rsp;
+    if (fs_base_out)
+        *fs_base_out = ctx.fs_base;
+    return 0;
+}
+
+int elf_exec(struct process *p, const char *path, char *const argv[],
+             char *const envp[])
+{
+    uint64_t entry = 0, rsp = 0, fs_base = 0;
+    int r = elf_load_image(p, path, argv, envp, &entry, &rsp, &fs_base);
+    if (r != 0)
+        return r;
+    uint64_t tid = sched_spawn_user(p, entry, rsp, fs_base);
     if (!tid)
         return -ENOMEM;
     process_set_pid(p, tid);
-    klog_loginfo("[elf] exec %s pid=%llu entry=0x%llx bias=0x%llx objs=%d\n\r",
-                 path, (unsigned long long)tid,
-                 (unsigned long long)entry, (unsigned long long)exe->base,
-                 ctx.nobjs);
     return 0;
 }

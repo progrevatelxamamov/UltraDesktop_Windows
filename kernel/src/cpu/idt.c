@@ -8,6 +8,7 @@
 #include <uacpi/types.h>
 #include <uacpi/platform/arch_helpers.h>
 #include <scheduler/scheduler.h>
+#include <process/process.h>
 #include <services/hal_apic.h>
 #include <services/irqservice.h>
 
@@ -49,6 +50,24 @@ void exception_handler(struct interrupt_frame *f) {
     }
 
     if (f->vector == 29) return;
+
+    if ((f->vector == 14 || f->vector == 13) && (f->cs & 3) == 3) {
+        thread_t *cur = sched_get_current();
+        if (cur && cur->process) {
+            uint64_t cr2 = 0;
+            if (f->vector == 14)
+                __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            klog_loginfo("[fault] user thread tid=%llu pid=%llu vector=%llu rip=0x%llx cr2=0x%llx err=0x%llx\n\r",
+                         (unsigned long long)cur->tid,
+                         (unsigned long long)cur->process->pid,
+                         (unsigned long long)f->vector,
+                         (unsigned long long)f->rip,
+                         (unsigned long long)cr2,
+                         (unsigned long long)f->error_code);
+            process_exit(cur->process, 139);
+            sched_terminate_current();
+        }
+    }
 
     const char *name = (f->vector < 32 && exception_names[f->vector])
                        ? exception_names[f->vector]
