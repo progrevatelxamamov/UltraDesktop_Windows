@@ -7,6 +7,7 @@
 #include <scheduler/scheduler.h>
 #include <services/globaltimeservice.h>
 #include <services/diskservice.h>
+#include <services/partservice.h>
 #include <stdio.h>
 #include <stb.h>
 
@@ -1624,6 +1625,107 @@ static void log_mount_cb(const char *source, const char *target,
             (flags & VFS_RDONLY) ? "ro" : "rw");
 }
 
+static const char *automount_fs_hint(struct part_entry *e, int scheme,
+                                     bool *skip)
+{
+    *skip = false;
+    uint8_t g[PART_GUID_SIZE];
+    if (scheme == PART_SCHEME_GPT) {
+        if (!part_gpt_well_known_guid(PART_GPT_TYPE_LINUX_SWAP, g) &&
+            part_guid_equal(e->type_guid, g)) {
+            *skip = true;
+            return NULL;
+        }
+        if (!part_gpt_well_known_guid(PART_GPT_TYPE_BIOS_BOOT, g) &&
+            part_guid_equal(e->type_guid, g)) {
+            *skip = true;
+            return NULL;
+        }
+        if (!part_gpt_well_known_guid(PART_GPT_TYPE_EFI_SYSTEM, g) &&
+            part_guid_equal(e->type_guid, g))
+            return "fat";
+        if (!part_gpt_well_known_guid(PART_GPT_TYPE_MS_BASIC, g) &&
+            part_guid_equal(e->type_guid, g))
+            return "fat";
+        if (!part_gpt_well_known_guid(PART_GPT_TYPE_LINUX_FS, g) &&
+            part_guid_equal(e->type_guid, g))
+            return "ext4";
+        return NULL;
+    }
+    switch (e->mbr_type) {
+    case 0x82:
+        *skip = true;
+        return NULL;
+    case 0x83:
+        return "ext4";
+    case 0x01:
+    case 0x04:
+    case 0x06:
+    case 0x0B:
+    case 0x0C:
+    case 0x0E:
+        return "fat";
+    default:
+        return NULL;
+    }
+}
+
+static void automount_disk(disk_t *disk)
+{
+    struct part_table_info info;
+    int err = part_read_table(disk, &info);
+    if (!err && info.scheme != PART_SCHEME_NONE) {
+        kprintf(0, "[vfs] %s: scheme=%s partitions=%d\n\r", disk->name,
+                part_scheme_name(info.scheme), info.partition_count);
+        struct part_entry parts[32];
+        int n = part_list(disk, parts, 32);
+        if (n < 0)
+            return;
+        for (int i = 0; i < n; i++) {
+            struct part_entry *e = &parts[i];
+            if (!e->is_logical && (e->mbr_type == 0x05 || e->mbr_type == 0x0F ||
+                                   e->mbr_type == 0x85)) {
+                kprintf(0, "[vfs] %s: extended container, skipping\n\r",
+                        e->name);
+                continue;
+            }
+            bool skip = false;
+            const char *hint = automount_fs_hint(e, info.scheme, &skip);
+            if (skip) {
+                kprintf(0, "[vfs] %s: swap/boot partition, skipping\n\r",
+                        e->name);
+                continue;
+            }
+            char src[64], tgt[80];
+            snprintf(src, sizeof(src), "/dev/%s", e->name);
+            snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
+            vfsdev_ensure_dir(tgt);
+            int r = -ENODEV;
+            if (hint)
+                r = vfs_mount(src, tgt, hint, 0, NULL);
+            if (r != 0)
+                r = vfs_mount(src, tgt, NULL, 0, NULL);
+            if (r == 0)
+                kprintf(0, "[vfs] automount %s on %s (%s)\n\r", src, tgt,
+                        part_scheme_name(info.scheme));
+            else
+                kprintf(0, "[vfs] %s: no filesystem recognized (%d)\n\r",
+                        e->name, r);
+        }
+        return;
+    }
+    {
+        char src[64], tgt[80];
+        snprintf(src, sizeof(src), "/dev/%s", disk->name);
+        snprintf(tgt, sizeof(tgt), "/mnt/%s", disk->name);
+        vfsdev_ensure_dir(tgt);
+        int r = vfs_mount(src, tgt, NULL, 0, NULL);
+        if (r == 0)
+            kprintf(0, "[vfs] automount %s on %s (whole disk)\n\r", src,
+                    tgt);
+    }
+}
+
 void vfs_init(void)
 {
     rec_mutex_init(&s_lock);
@@ -1652,26 +1754,8 @@ void vfs_init(void)
     struct disk_collect coll;
     memset(&coll, 0, sizeof(coll));
     disk_foreach(collect_disk_cb, &coll);
-    for (int i = 0; i < coll.count; i++) {
-        disk_t *disk = coll.disks[i];
-        struct vfsdev_partition parts[16];
-        char cand_names[17][40];
-        int ncand = 0;
-        strncpy(cand_names[ncand++], disk->name, 39);
-        int nparts = vfsdev_list_partitions(disk, parts, 16);
-        for (int p = 0; p < nparts && ncand < 17; p++) {
-            strncpy(cand_names[ncand++], parts[p].name, 39);
-        }
-        for (int c = 0; c < ncand; c++) {
-            char src[64], tgt[80];
-            snprintf(src, sizeof(src), "/dev/%s", cand_names[c]);
-            snprintf(tgt, sizeof(tgt), "/mnt/%s", cand_names[c]);
-            vfsdev_ensure_dir(tgt);
-            int r = vfs_mount(src, tgt, NULL, 0, NULL);
-            if (r == 0)
-                kprintf(0, "[vfs] automount %s on %s\n\r", src, tgt);
-        }
-    }
+    for (int i = 0; i < coll.count; i++)
+        automount_disk(coll.disks[i]);
     kprintf(0, "[vfs] mounts:\n\r");
     vfs_mount_list(log_mount_cb, NULL);
 }

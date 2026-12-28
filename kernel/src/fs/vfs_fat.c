@@ -1,5 +1,6 @@
 #include <fs/vfs.h>
 #include <fs/vfsdev.h>
+#include <services/partservice.h>
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -686,7 +687,7 @@ static int fat_mount_fn(struct vfs_mount *mnt, const char *source,
         return -ENODEV;
     }
     uint64_t off = 0, size = 0;
-    int err = vfsdev_get_block(source, &data->disk, &off, &size);
+    int err = part_get_block(source, &data->disk, &off, &size);
     if (err) {
         fat_put_super(sb);
         return err;

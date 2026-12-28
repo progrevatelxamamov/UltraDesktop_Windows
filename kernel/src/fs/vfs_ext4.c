@@ -1,5 +1,6 @@
 #include <fs/vfs.h>
 #include <fs/vfsdev.h>
+#include <services/partservice.h>
 #include <string.h>
 #include <stdlib.h>
 #include <kpcontrol.h>
@@ -767,7 +768,7 @@ static int ext4_mount_fn(struct vfs_mount *mnt, const char *source,
         return -ENODEV;
     }
     uint64_t off = 0, size = 0;
-    int err = vfsdev_get_block(source, &data->disk, &off, &size);
+    int err = part_get_block(source, &data->disk, &off, &size);
     if (err) {
         ext4_put_super(sb);
         return err;

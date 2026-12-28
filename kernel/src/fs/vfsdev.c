@@ -310,7 +310,7 @@ static struct vfsdev_node *ensure_block_node(const char *name)
     disk_t *disk = NULL;
     uint64_t offset = 0;
     uint64_t size = 0;
-    if (vfsdev_get_block(name, &disk, &offset, &size) != 0)
+    if (part_get_block(name, &disk, &offset, &size) != 0)
         return NULL;
     struct vfsdev_node *node = node_new(name, KIND_BLOCK, 0660);
     if (!node)
@@ -329,8 +329,8 @@ static void ensure_all_block_nodes(void)
         if (!d)
             continue;
         ensure_block_node(d->name);
-        struct vfsdev_partition parts[16];
-        int n = vfsdev_list_partitions(d, parts, 16);
+        struct part_entry parts[32];
+        int n = part_list(d, parts, 32);
         for (int p = 0; p < n; p++)
             ensure_block_node(parts[p].name);
     }
