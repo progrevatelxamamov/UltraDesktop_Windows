@@ -1711,6 +1711,17 @@ static void automount_disk(disk_t *disk)
                 r = vfs_mount(src, tgt, hint, 0, NULL);
             if (r != 0)
                 r = vfs_mount(src, tgt, NULL, 0, NULL);
+            if (r != 0 && is_root) {
+                snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
+                vfsdev_ensure_dir(tgt);
+                if (hint)
+                    r = vfs_mount(src, tgt, hint, 0, NULL);
+                if (r != 0)
+                    r = vfs_mount(src, tgt, NULL, 0, NULL);
+                if (r == 0)
+                    kprintf(0, "[vfs] root mount on / failed, mounted %s on %s\n\r", src, tgt);
+                is_root = false;
+            }
             if (r == 0) {
                 kprintf(0, "[vfs] automount %s on %s (%s)\n\r", src, tgt,
                         part_scheme_name(info.scheme));
