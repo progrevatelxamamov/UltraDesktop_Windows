@@ -65,13 +65,8 @@ static uint16_t iso_lookup(uint32_t gsi) {
 /* -------------------------------------------------------------------------- */
 
 static void *hal_map_mmio(uint64_t pa) {
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    uint64_t pa_aligned = pa & ~(PAGE_SIZE - 1);
-    uint64_t va_aligned = hhdm + pa_aligned;
-
-    vmm_map_page(get_kernel_pml4(), pa_aligned, va_aligned,
-                 PTE_PRESENT | PTE_WRITABLE | PTE_NX);
-    return (void *)(hhdm + pa);
+    return vmm_map_mmio(pa, PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE | PTE_WRITE_THROUGH);
 }
 
 /* -------------------------------------------------------------------------- */

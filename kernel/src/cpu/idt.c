@@ -48,9 +48,7 @@ void exception_handler(struct interrupt_frame *f) {
         return;
     }
 
-    if (f->vector == 29) {
-        
-    }
+    if (f->vector == 29) return;
 
     const char *name = (f->vector < 32 && exception_names[f->vector])
                        ? exception_names[f->vector]
@@ -83,7 +81,7 @@ void exception_handler(struct interrupt_frame *f) {
     klog_loginfo("  ds=0x%04x es=0x%04x fs=0x%04x gs=0x%04x\n\r",
                 ds, es, fs, gs);
 
-    if (f->vector == 14 | f->vector == 13 | f->vector == 15) {
+    if (f->vector == 14) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         klog_loginfo("  cr2=0x%016llx\n", (unsigned long long)cr2);
@@ -135,7 +133,7 @@ void idt_init(void) {
     idtr.base = (uintptr_t)&idt[0];
     idtr.limit = (uint16_t)sizeof(idt_entry_t) * 256 - 1;
 
-    for (uint16_t vector = 0; vector < 256; vector++) {   // ← uint16_t, не uint8_t!
+    for (uint16_t vector = 0; vector < 256; vector++) {
         idt_set_descriptor((uint8_t)vector, isr_stub_table[vector], 0x8E);
         vectors[vector] = true;
     }

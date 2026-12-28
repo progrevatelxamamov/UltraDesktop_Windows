@@ -9,9 +9,7 @@
 #include <stb.h>
 #include <services/diskservice.h>
 
-extern struct limine_hhdm_request dump_of_hhdm_request;
 
-/* Битовые маски PxCMD и PxTFD */
 #define PXCMD_ST   0x0001
 #define PXCMD_FRE  0x0010
 #define PXCMD_FR   0x4000
@@ -23,37 +21,24 @@ extern struct limine_hhdm_request dump_of_hhdm_request;
 static ahci_disk_t g_disks[AHCI_MAX_DISKS];
 static int         g_ndisks = 0;
 
-/* Хелпер: физический адрес -> виртуальный (HHDM) для оперативной памяти */
 static inline void *phys_to_virt(uint64_t phys) {
-    if (!dump_of_hhdm_request.response) return (void *)phys;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    if (phys >= hhdm) return (void *)phys;
-    return (void *)(hhdm + phys);
+    uint64_t hhdm = pmm_get_hhdmoffset();
+    if (!hhdm) return NULL;
+    if (phys >= hhdm) return (void *)(uintptr_t)phys;
+    return (void *)(uintptr_t)(hhdm + phys);
 }
 
-/* Хелпер: виртуальный адрес -> физический */
 static inline uint64_t virt_to_phys(void *virt) {
-    if (!dump_of_hhdm_request.response) return (uint64_t)(uintptr_t)virt;
+    uint64_t hhdm = pmm_get_hhdmoffset();
     uint64_t addr = (uint64_t)(uintptr_t)virt;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
+    if (!hhdm) return addr;
     if (addr >= hhdm) return addr - hhdm;
     return addr;
 }
 
-/* Маппинг MMIO регистров PCI в виртуальное адресное пространство ядра */
 static void *map_mmio(uint64_t phys, size_t size) {
-    if (!dump_of_hhdm_request.response) return NULL;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    uint64_t start_phys = phys & ~(PAGE_SIZE - 1);
-    uint64_t end_phys   = (phys + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-    for (uint64_t p = start_phys; p < end_phys; p += PAGE_SIZE) {
-        uint64_t virt = hhdm + p;
-        vmm_map_page(get_kernel_pml4(), p, virt,
-                     PTE_PRESENT | PTE_WRITABLE | PTE_NX);
-    }
-
-    return (void *)(hhdm + phys);
+    return vmm_map_mmio(phys, size,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE | PTE_WRITE_THROUGH);
 }
 
 /* Доступ к регистрам HBA */
@@ -91,17 +76,25 @@ static bool ahci_rebase(ahci_disk_t *d) {
     void *fb_mem  = pmm_alloc(1);
     void *ct_mem  = pmm_alloc(1);
     
-    /* 128 секторов * 512 байт = 64 КБ = 16 страниц */
     size_t buf_pages = (MAX_SECT * 512) / PAGE_SIZE;
     void *buf_mem = pmm_alloc(buf_pages);
 
-    if (!clb_mem || !fb_mem || !ct_mem || !buf_mem)
+    if (!clb_mem || !fb_mem || !ct_mem || !buf_mem) {
+        if (clb_mem) pmm_free(clb_mem, 1);
+        if (fb_mem) pmm_free(fb_mem, 1);
+        if (ct_mem) pmm_free(ct_mem, 1);
+        if (buf_mem) pmm_free(buf_mem, buf_pages);
         return false;
+    }
 
     d->clb_phys = virt_to_phys(clb_mem);
     d->fb_phys  = virt_to_phys(fb_mem);
     d->ct_phys  = virt_to_phys(ct_mem);
     d->buf_phys = virt_to_phys(buf_mem);
+
+    if (!phys_to_virt(d->clb_phys) || !phys_to_virt(d->fb_phys) ||
+        !phys_to_virt(d->ct_phys) || !phys_to_virt(d->buf_phys))
+        return false;
 
     memset(phys_to_virt(d->clb_phys), 0, PAGE_SIZE);
     memset(phys_to_virt(d->fb_phys), 0, PAGE_SIZE);
@@ -232,12 +225,14 @@ static bool ahci_rw(int disk, uint64_t lba, void *buf, uint32_t count, bool writ
 
 static int ahci_ops_read(disk_t *d, uint64_t lba, uint32_t count, void *buf) {
     ahci_disk_t *ad = (ahci_disk_t *)d->priv;
-    return ahci_disk_read(ad->port_num, lba, buf, count) ? 0 : -1;
+    if (!ad) return -1;
+    return ahci_disk_read((int)(ad - g_disks), lba, buf, count) ? 0 : -1;
 }
 
 static int ahci_ops_write(disk_t *d, uint64_t lba, uint32_t count, const void *buf) {
     ahci_disk_t *ad = (ahci_disk_t *)d->priv;
-    return ahci_disk_write(ad->port_num, lba, buf, count) ? 0 : -1;
+    if (!ad) return -1;
+    return ahci_disk_write((int)(ad - g_disks), lba, buf, count) ? 0 : -1;
 }
 
 static const disk_ops_t g_ahci_disk_ops = {
@@ -257,30 +252,27 @@ static int ahci_driver_probe(device_t *dev) {
 }
 
 static int ahci_driver_start(device_t *dev) {
-    /* 1. Включаем Bus Master и Memory Space в PCI Command Register */
-    uint16_t cmd = pci_cfg_read16(dev->bus_num, dev->slot, dev->func, 0x04);
-    pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04, cmd | (1 << 2) | (1 << 1));
+    int before = g_ndisks;
+    uint32_t cmd = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x04);
+    pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04, cmd | (1u << 2) | (1u << 1));
 
-    /* 2. Очищаем физический адрес ABAR от флагов BAR (биты 0..3) */
-    uint64_t abar_phys = dev->bars[5] & ~0xFULL;
+    if (dev->bars[5] & 0x1u) return -1;
+    uint64_t abar_phys = pci_bar_address(dev, 5);
     if (!abar_phys) return -1;
 
-    /* 3. СМАПИТЬ MMIO СТРАНИЦЫ В PML4 ТАБЛИЦУ ЯДРА */
     volatile uint8_t *abar = (volatile uint8_t *)map_mmio(abar_phys, 0x2000);
     if (!abar) return -1;
 
-    /* 4. BIOS / OS Handoff (BOHC) */
     if (*hba_reg(abar, 0x24) & 1) {
-        *hba_reg(abar, 0x28) |= (1u << 1); // OS Ownership
+        *hba_reg(abar, 0x28) |= (1u << 1);
         for (int i = 0; i < 2000000 && (*hba_reg(abar, 0x28) & 1); ++i)
             __builtin_ia32_pause();
     }
 
-    /* 5. Включаем AHCI (GHC.AE = 1) */
     *hba_reg(abar, 0x04) |= (1u << 31);
 
     bool sss = (*hba_reg(abar, 0x00) & (1u << 27)) != 0;
-    uint32_t pi = *hba_reg(abar, 0x0C); // Ports Implemented
+    uint32_t pi = *hba_reg(abar, 0x0C);
 
     for (int p = 0; p < 32 && g_ndisks < AHCI_MAX_DISKS; ++p) {
         if (!(pi & (1u << p))) continue;
@@ -327,7 +319,7 @@ static int ahci_driver_start(device_t *dev) {
         ++g_ndisks;
     }
 
-    return (g_ndisks > 0) ? 0 : -1;
+    return (g_ndisks > before) ? 0 : -1;
 }
 
 /* ========================================================================= */

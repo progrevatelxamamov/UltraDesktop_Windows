@@ -124,33 +124,23 @@ static int         g_ndisk = 0;
 /* ========================================================================= */
 
 static inline void *phys_to_virt(uint64_t phys) {
-    if (!dump_of_hhdm_request.response) return (void *)phys;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    if (phys >= hhdm) return (void *)phys;
-    return (void *)(hhdm + phys);
+    uint64_t hhdm = pmm_get_hhdmoffset();
+    if (!hhdm) return NULL;
+    if (phys >= hhdm) return (void *)(uintptr_t)phys;
+    return (void *)(uintptr_t)(hhdm + phys);
 }
 
 static inline uint64_t virt_to_phys(void *virt) {
-    if (!dump_of_hhdm_request.response) return (uint64_t)(uintptr_t)virt;
+    uint64_t hhdm = pmm_get_hhdmoffset();
     uint64_t addr = (uint64_t)(uintptr_t)virt;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
+    if (!hhdm) return addr;
     if (addr >= hhdm) return addr - hhdm;
     return addr;
 }
 
-/* Отображение регистров MMIO со строгим отключением кэширования CPU (UC) */
 static void *map_mmio(uint64_t phys, size_t size) {
-    if (!dump_of_hhdm_request.response) return NULL;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    uint64_t start_phys = phys & ~(PAGE_SIZE - 1);
-    uint64_t end_phys   = (phys + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-    for (uint64_t p = start_phys; p < end_phys; p += PAGE_SIZE) {
-        uint64_t virt = hhdm + p;
-        vmm_map_page(get_kernel_pml4(), p, virt,
-                     PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_PCD | PTE_PWT);
-    }
-    return (void *)(hhdm + phys);
+    return vmm_map_mmio(phys, size,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE | PTE_WRITE_THROUGH);
 }
 
 static void spin_ms(uint32_t ms) {
@@ -269,10 +259,19 @@ static bool make_queue(nvme_queue_t *q, uint32_t id) {
 
     void *sq_mem = pmm_alloc(1);
     void *cq_mem = pmm_alloc(1);
-    if (!sq_mem || !cq_mem) return false;
+    if (!sq_mem || !cq_mem) {
+        if (sq_mem) pmm_free(sq_mem, 1);
+        if (cq_mem) pmm_free(cq_mem, 1);
+        return false;
+    }
 
     q->sq_phys = virt_to_phys(sq_mem);
     q->cq_phys = virt_to_phys(cq_mem);
+    if (!phys_to_virt(q->sq_phys) || !phys_to_virt(q->cq_phys)) {
+        pmm_free(sq_mem, 1);
+        pmm_free(cq_mem, 1);
+        return false;
+    }
 
     memset(phys_to_virt(q->sq_phys), 0, NVME_PAGE_SIZE);
     memset(phys_to_virt(q->cq_phys), 0, NVME_PAGE_SIZE);
@@ -358,22 +357,14 @@ static void nvme_start_ctrl(device_t *dev) {
     memset(c, 0, sizeof(*c));
     c->model[0] = '\0';
 
-    /* Читаем 32 бита (смещение 0x04: Command [0..15] + Status [16..31]) */
     uint32_t pci_cmd_stat = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x04);
-
-    /* Включаем Bus Master (бит 2) и Memory Space (бит 1).
-    Верхние 16 бит (Status) зануляем, чтобы не сбросить флаги статуса шины PCIe */
-    uint32_t new_cmd = (pci_cmd_stat & 0xFFFF) | (1 << 2) | (1 << 1);
+    uint32_t new_cmd = (pci_cmd_stat & 0xFFFF) | (1u << 2) | (1u << 1);
     pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04, new_cmd);
 
-    /* Сборка 64-битного физического адреса BAR0 */
-    uint64_t phys = dev->bars[0] & ~0xFULL;
-    if ((dev->bars[0] & 0x6) == 0x4) {
-        phys |= ((uint64_t)dev->bars[1] << 32);
-    }
+    if (dev->bars[0] & 0x1u) return;
+    uint64_t phys = pci_bar_address(dev, 0);
     if (!phys) return;
 
-    /* Мапим базовое пространство регистров (16 КБ) */
     c->bar = (volatile uint8_t *)map_mmio(phys, 0x4000);
     if (!c->bar) return;
 
@@ -418,6 +409,10 @@ static void nvme_start_ctrl(device_t *dev) {
     c->buf_phys  = virt_to_phys(buf_mem);
     c->list_phys = virt_to_phys(list_mem);
     c->buf       = (uint8_t *)phys_to_virt(c->buf_phys);
+    if (!c->buf || !phys_to_virt(c->list_phys)) {
+        kprintf(0, "[NVMe] Error: Memory allocation failed\n\r");
+        return;
+    }
     c->max_bytes = BUF_BYTES;
 
     uint64_t *list = (uint64_t *)phys_to_virt(c->list_phys);
@@ -605,8 +600,9 @@ static int nvme_driver_probe(device_t *dev) {
 }
 
 static int nvme_driver_start(device_t *dev) {
+    int before = g_ndisk;
     nvme_start_ctrl(dev);
-    return (g_ndisk > 0) ? 0 : -1;
+    return (g_ndisk > before) ? 0 : -1;
 }
 
 static const struct driver_ops g_nvme_ops = {

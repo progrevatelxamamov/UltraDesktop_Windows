@@ -54,9 +54,9 @@ uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr *out_rsdp_address) {
         return UACPI_STATUS_NOT_FOUND;
 
     uint64_t addr = (uint64_t)dump_of_acpi_request.response->address;
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
+    uint64_t hhdm = pmm_get_hhdmoffset();
 
-    if (addr >= hhdm)
+    if (hhdm && addr >= hhdm)
         addr -= hhdm;
 
     *out_rsdp_address = (uacpi_phys_addr)addr;
@@ -68,17 +68,8 @@ void *uacpi_kernel_map(uacpi_phys_addr addr, uacpi_size len) {
     if (len == 0)
         return NULL;
 
-    uint64_t hhdm = dump_of_hhdm_request.response->offset;
-    uint64_t start_phys = addr & ~(PAGE_SIZE - 1);
-    uint64_t end_phys   = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-    for (uint64_t p = start_phys; p < end_phys; p += PAGE_SIZE) {
-        uint64_t virt = hhdm + p;
-        vmm_map_page(get_kernel_pml4(), p, virt,
-                     PTE_PRESENT | PTE_WRITABLE | PTE_NX);
-    }
-
-    return (void *)(hhdm + addr);
+    if (len > UINT64_MAX - addr) return NULL;
+    return vmm_map_mmio(addr, len, PTE_PRESENT | PTE_WRITABLE | PTE_NX);
 }
 
 void uacpi_kernel_unmap(void *addr, uacpi_size len) {

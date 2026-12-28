@@ -92,6 +92,7 @@ void pci_cfg_write32(uint8_t bus, uint8_t slot, uint8_t func,
                             uint8_t off, uint32_t val);
 uint64_t pci_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
                              int bar_idx, uint32_t raw);
+uint64_t pci_bar_address(const device_t *dev, int bar_idx);
 enum device_type pci_classify(uint8_t class_code, uint8_t subclass,
                                      uint8_t prog_if);
 
