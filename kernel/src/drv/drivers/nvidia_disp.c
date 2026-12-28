@@ -161,6 +161,11 @@ static struct {
     volatile uint8_t *sync;
     bool cursor_on, cursor_failed;
     volatile uint8_t *cursor_image[NV_HEADS];
+    /* Экраны для внешних потребителей (WM/present): кадры в VRAM. */
+    volatile uint8_t *second_mem;
+    uint32_t second_w, second_h;
+    volatile uint8_t *first_mem;
+    uint32_t first_w, first_h;
 } nv_d;
 
 static struct nv_plane nv_g_plane[NV_HEADS] = {{.x = -1, .y = -1},
@@ -1420,6 +1425,24 @@ bool nvidia_disp_lit(void)
     return nv_d.lit;
 }
 
+volatile uint8_t *nvidia_second_fb(uint32_t *w_out, uint32_t *h_out)
+{
+    if (w_out)
+        *w_out = nv_d.second_w;
+    if (h_out)
+        *h_out = nv_d.second_h;
+    return nv_d.second_mem;
+}
+
+volatile uint8_t *nvidia_first_fb(uint32_t *w_out, uint32_t *h_out)
+{
+    if (w_out)
+        *w_out = nv_d.first_w;
+    if (h_out)
+        *h_out = nv_d.first_h;
+    return nv_d.first_mem;
+}
+
 struct nvidia_second_screen nvidia_gsp_second_screen(const struct nvidia_card *card,
                                                      nvidia_log_fn log)
 {
@@ -1491,6 +1514,13 @@ struct nvidia_second_screen nvidia_gsp_second_screen(const struct nvidia_card *c
     nvidia_ce_register_frame(mem, NV_VRAM_SECOND, bytes);
     if (second_spare)
         nvidia_ce_register_frame(second_spare, NV_VRAM_SECOND_SPARE, bytes);
+    /* Экспорт экранов для WM (CardBlit-цели). */
+    nv_d.second_mem = (volatile uint8_t *)mem;
+    nv_d.second_w = o->timing.width;
+    nv_d.second_h = o->timing.height;
+    nv_d.first_mem = first_mem;
+    nv_d.first_w = first_w;
+    nv_d.first_h = first_h;
     if (card->drm) {
         // Второй экран — обычное кадровое устройство из видеопамяти; первый
         // остаётся primary simplefb, его кадр Limine карта и так показывает.

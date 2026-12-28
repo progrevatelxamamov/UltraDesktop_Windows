@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 #ifndef PMM_MAX_ORDER
-#define PMM_MAX_ORDER 12
+#define PMM_MAX_ORDER 14
 #endif
 
 #ifndef PMM_MAX_REGIONS

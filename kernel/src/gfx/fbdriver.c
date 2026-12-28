@@ -1,20 +1,103 @@
 /* Портировано из ЫвакОС: https://github.com/philipbox-dev/YvakOS.git
- * UltraDesktop - вывод заднего буфера менеджера в кадр прошивки Limine.
- * Как present в framebuffer.cpp ЫвакОС, только путь один: строки заднего
- * буфера в fb по маскам каналов; быстрый путь для обычного BGRA8888.
- * CE-копировщик сюда подключается позже тем же CardBlit-хуком.
+ * UltraDesktop - вывод заднего буфера менеджера на экраны.
+ *
+ * CardBlit: если NVIDIA зажгла свои экраны, презент идёт в кадры VRAM
+ * копировщиком CE (nvidia_ce_blit), а не процессором; при выключенном
+ * копировщике или маленькой повреждённой области - построчно memcpy.
+ * Два монитора: виртуальный рабочий стол WM = оба экрана встык
+ * (первый слева, второй справа, верхняя кромка общая), present режет
+ * damage-прямоугольник по каждому выходу. Без NVIDIA - один Limine-кадр,
+ * как раньше (маски каналов прошивки).
  */
 #include <gfx/wm.h>
+#include <gfx/ssfn.h>
+#include <gfx/shell.h>
 #include <limine.h>
+#include <fs/vfs.h>
 #include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <services/inoutservice.h>
+#include <drv/nvidia.h>
+#include <mm/pmm.h>
 
 extern struct limine_framebuffer *boot_framebuffer(void);
 
+#define UD_MAX_OUTPUTS 2
+
+typedef struct {
+    volatile uint8_t *mem; /* кадр в VRAM или адрес Limine-кадра */
+    int w, h;
+    int pitch; /* байт на строку */
+    int xoff;  /* левый край в виртуальном рабочем столе */
+    bool ea;   /* NVIDIA VRAM: доступен CardBlit (CE) */
+} ud_output_t;
+
+static ud_output_t g_out[UD_MAX_OUTPUTS];
+static int g_out_count;
 static struct limine_framebuffer *g_fb;
-static uint32_t g_rmask, g_gmask, g_bmask;
-static int g_rmax, g_gmax, g_bmax;
 static bool g_fast_bgra;
+
+/* Шрифт SSFN 2.0: внешний osdata/fonts/default.sfn (SFN2) или встроенный. */
+static ud_font_t g_font;
+static uint8_t *g_font_buf;
+static bool g_font_ready;
+
+struct ud_mnt_list {
+    char names[16][64];
+    int count;
+};
+
+static int ud_mnt_filldir(void *ctx, const char *name, unsigned int name_len,
+                          vfs_ino_t ino, uint32_t type, uint64_t pos)
+{
+    struct ud_mnt_list *l = (struct ud_mnt_list *)ctx;
+    (void)ino;
+    (void)pos;
+    if (type != DT_DIR || l->count >= 16)
+        return 0;
+    if (name_len >= sizeof(l->names[0]))
+        name_len = sizeof(l->names[0]) - 1;
+    memcpy(l->names[l->count], name, name_len);
+    l->names[l->count][name_len] = 0;
+    if (strcmp(l->names[l->count], ".") && strcmp(l->names[l->count], ".."))
+        ++l->count;
+    return 0;
+}
+
+static void load_font(void)
+{
+    static const char *prefixes[] = {"", "/osdata"};
+    char path[160];
+    size_t i;
+    struct ud_mnt_list l;
+    int dfd;
+    if (g_font_ready)
+        return;
+    g_font_ready = true; /* один раз за загрузку; буфер живёт вечно */
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        path[0] = 0;
+        strcat(path, prefixes[i]);
+        strcat(path, "/fonts/default.sfn");
+        if (ud_font_load_file(path, &g_font, &g_font_buf))
+            return;
+    }
+    memset(&l, 0, sizeof(l));
+    dfd = vfs_open("/mnt", O_RDONLY | O_DIRECTORY, 0);
+    if (dfd >= 0) {
+        vfs_iterate(dfd, &l, ud_mnt_filldir);
+        vfs_close(dfd);
+        for (i = 0; (int)i < l.count; i++) {
+            path[0] = 0;
+            strcat(path, "/mnt/");
+            strcat(path, l.names[i]);
+            strcat(path, "/fonts/default.sfn");
+            if (ud_font_load_file(path, &g_font, &g_font_buf))
+                return;
+        }
+    }
+    ud_font_use_default(&g_font);
+}
 
 static uint32_t fb_channel(uint32_t value8, int mask_size, int mask_shift)
 {
@@ -22,58 +105,157 @@ static uint32_t fb_channel(uint32_t value8, int mask_size, int mask_shift)
     return ((value8 * max / 255u) << mask_shift);
 }
 
-static void present_rows(void *ctx, const ud_surface *back, ud_rect rect)
+static int imax(int a, int b) { return a > b ? a : b; }
+static int imin(int a, int b) { return a < b ? a : b; }
+
+/* Один выход: клип damage-прямоугольника под этот экран и вывод. */
+static void present_output(const ud_output_t *o, const ud_surface *back,
+                           ud_rect rect)
 {
-    uint8_t *base;
-    int y;
-    (void)ctx;
-    if (!g_fb || !g_fb->address)
+    int cx0 = imax(rect.x, o->xoff);
+    int cx1 = imin(rect.x + rect.w, o->xoff + o->w);
+    int cy0 = imax(rect.y, 0);
+    int cy1 = imin(rect.y + rect.h, o->h);
+    int lx, w, h, y;
+    if (cx1 <= cx0 || cy1 <= cy0)
         return;
-    base = (uint8_t *)g_fb->address;
-    for (y = rect.y; y < rect.y + rect.h; y++) {
-        uint8_t *dst_row = base + (size_t)y * (size_t)g_fb->pitch;
-        const uint32_t *src_row = back->px + (size_t)y * (size_t)back->stride;
+    lx = cx0 - o->xoff;
+    w = cx1 - cx0;
+    h = cy1 - cy0;
+
+    if (o->ea && nvidia_ce_present_on()) {
+        /* CardBlit: задний буфер лежит в физ. памяти непрерывно (malloc-
+           блок), CE копирует строки целиком; источник - физ. адрес. */
+        const uint32_t *src = back->px + (size_t)cy0 * (size_t)back->stride + cx0;
+        uint64_t src_phys = (uint64_t)(uintptr_t)src - pmm_get_hhdmoffset();
+        volatile uint8_t *dst = o->mem + (size_t)cy0 * (size_t)o->pitch +
+                                (size_t)lx * 4u;
+        if (nvidia_ce_blit(dst, (uint32_t)o->pitch, src_phys,
+                           (uint32_t)back->stride * 4u, (uint32_t)w * 4u,
+                           (uint32_t)h))
+            return;
+        /* копировщик отказался/выпал - падаем в CPU ниже */
+    }
+
+    for (y = cy0; y < cy1; y++) {
+        uint8_t *dst_row = (uint8_t *)o->mem + (size_t)y * (size_t)o->pitch;
+        const uint32_t *src_row = back->px + (size_t)y * (size_t)back->stride + cx0;
+        uint32_t *dst = (uint32_t *)(dst_row + (size_t)lx * 4u);
         int x;
-        if (g_fast_bgra) {
-            uint32_t *dst = (uint32_t *)(dst_row + (size_t)rect.x * 4u);
-            const uint32_t *src = src_row + rect.x;
-            for (x = 0; x < rect.w; x++)
-                dst[x] = src[x] | 0xFF000000u;
+        if (o->ea || g_fast_bgra) {
+            for (x = 0; x < w; x++)
+                dst[x] = src_row[x] | 0xFF000000u;
         } else {
-            uint32_t *dst = (uint32_t *)(dst_row + (size_t)rect.x * 4u);
-            const uint32_t *src = src_row + rect.x;
-            for (x = 0; x < rect.w; x++) {
-                uint32_t p = src[x];
-                dst[x] = fb_channel((p >> 16) & 0xFFu, g_fb->red_mask_size, g_fb->red_mask_shift)
-                       | fb_channel((p >> 8) & 0xFFu, g_fb->green_mask_size, g_fb->green_mask_shift)
-                       | fb_channel(p & 0xFFu, g_fb->blue_mask_size, g_fb->blue_mask_shift);
+            for (x = 0; x < w; x++) {
+                uint32_t p = src_row[x];
+                dst[x] = fb_channel((p >> 16) & 0xFFu, g_fb->red_mask_size,
+                                     g_fb->red_mask_shift)
+                       | fb_channel((p >> 8) & 0xFFu, g_fb->green_mask_size,
+                                     g_fb->green_mask_shift)
+                       | fb_channel(p & 0xFFu, g_fb->blue_mask_size,
+                                     g_fb->blue_mask_shift);
             }
         }
     }
-    (void)g_rmask; (void)g_gmask; (void)g_bmask;
-    (void)g_rmax; (void)g_gmax; (void)g_bmax;
+}
+
+static void present_all(void *ctx, const ud_surface *back, ud_rect rect)
+{
+    int i;
+    (void)ctx;
+    for (i = 0; i < g_out_count; i++)
+        present_output(&g_out[i], back, rect);
+}
+
+/* Выходы: NVIDIA-экраны, если зажжены, иначе кадр Limine. */
+static int probe_outputs(void)
+{
+    uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+    volatile uint8_t *first = NULL, *second = NULL;
+    memset(g_out, 0, sizeof(g_out));
+    g_out_count = 0;
+    if (nvidia_disp_lit()) {
+        first = nvidia_first_fb(&w1, &h1);
+        second = nvidia_second_fb(&w2, &h2);
+    }
+    if (first && w1 && h1) {
+        g_out[0].mem = first;
+        g_out[0].w = (int)w1;
+        g_out[0].h = (int)h1;
+        g_out[0].pitch = (int)w1 * 4;
+        g_out[0].xoff = 0;
+        g_out[0].ea = true;
+        g_out_count = 1;
+        if (second && w2 && h2) {
+            g_out[1].mem = second;
+            g_out[1].w = (int)w2;
+            g_out[1].h = (int)h2;
+            g_out[1].pitch = (int)w2 * 4;
+            g_out[1].xoff = (int)w1;
+            g_out[1].ea = true;
+            g_out_count = 2;
+        }
+        return 0;
+    }
+    g_fb = boot_framebuffer();
+    if (!g_fb || !g_fb->address || g_fb->bpp != 32)
+        return -1;
+    g_fast_bgra = g_fb->red_mask_size == 8 && g_fb->red_mask_shift == 16 &&
+                  g_fb->green_mask_size == 8 && g_fb->green_mask_shift == 8 &&
+                  g_fb->blue_mask_size == 8 && g_fb->blue_mask_shift == 0;
+    g_out[0].mem = (volatile uint8_t *)g_fb->address;
+    g_out[0].w = (int)g_fb->width;
+    g_out[0].h = (int)g_fb->height;
+    g_out[0].pitch = (int)g_fb->pitch;
+    g_out[0].xoff = 0;
+    g_out[0].ea = false;
+    g_out_count = 1;
+    return 0;
+}
+
+static int init_wm_for_outputs(int count)
+{
+    int w = 0, h = 0, i;
+    for (i = 0; i < count; i++) {
+        w += g_out[i].w;
+        h = imax(h, g_out[i].h);
+    }
+    if (udwm_init(w, h, present_all, NULL) != 0)
+        return -1;
+    udwm_set_font(&g_font);
+    udshell_set_font(&g_font);
+    udshell_attach();
+    inout_set_screen_bounds(w, h);
+    return 0;
 }
 
 int udgfx_init_from_bootfb(void)
 {
-    struct limine_framebuffer *fb = boot_framebuffer();
-    if (!fb || !fb->address || fb->bpp != 32)
+    load_font();
+    if (probe_outputs() != 0)
         return -1;
-    g_fb = fb;
-    g_fast_bgra = fb->red_mask_size == 8 && fb->red_mask_shift == 16 &&
-                  fb->green_mask_size == 8 && fb->green_mask_shift == 8 &&
-                  fb->blue_mask_size == 8 && fb->blue_mask_shift == 0;
-    if (udwm_init((int)fb->width, (int)fb->height, present_rows, NULL) != 0)
-        return -1;
-    inout_set_screen_bounds((int32_t)fb->width, (int32_t)fb->height);
-    return 0;
+    if (g_out_count == 2 && init_wm_for_outputs(2) == 0)
+        return 0;
+    if (init_wm_for_outputs(1) == 0) {
+        g_out_count = 1; /* объединённый буфер не влез - один экран */
+        return 0;
+    }
+    return -1;
+}
+
+static void clear_outputs(void)
+{
+    int i;
+    for (i = 0; i < g_out_count; i++) {
+        const ud_output_t *o = &g_out[i];
+        int y;
+        for (y = 0; y < o->h; y++)
+            memset((uint8_t *)o->mem + (size_t)y * (size_t)o->pitch, 0,
+                   (size_t)o->pitch);
+    }
 }
 
 void udgfx_clear_bootfb(void)
 {
-    uint64_t y;
-    if (!g_fb || !g_fb->address)
-        return;
-    for (y = 0; y < g_fb->height; y++)
-        memset((uint8_t *)g_fb->address + (size_t)y * (size_t)g_fb->pitch, 0, g_fb->pitch);
+    clear_outputs();
 }

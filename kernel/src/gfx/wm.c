@@ -7,6 +7,7 @@
  * окна - структуры с колбэками, вывод - present-колбэк в заднем буфере.
  */
 #include <gfx/wm.h>
+#include <gfx/ssfn.h>
 #include <gfx/udwin.h>
 #include <string.h>
 
@@ -50,15 +51,19 @@ uint64_t udwm_now_ms(void)
 #define MOD_ALT 4u
 #define MOD_META 8u
 
-/* Тема v1 (своя, оболочка потом задаст свою палитру). */
-#define COL_WALL_TOP UD_RGB(44, 49, 66)
-#define COL_WALL_BOT UD_RGB(15, 17, 24)
-#define COL_FRAME UD_RGB(30, 33, 41)
-#define COL_TITLE_ON UD_RGB(52, 58, 71)
-#define COL_TITLE_OFF UD_RGB(36, 39, 48)
-#define COL_BTN_CLOSE UD_RGB(205, 84, 84)
-#define COL_BTN_MAX UD_RGB(110, 168, 110)
-#define COL_BTN_MIN UD_RGB(205, 175, 84)
+/* Тема Windows 10: светлая полоса заголовка, тёмный текст, плоские
+   кнопки-глифы справа, тонкая рамка, квадратные углы. */
+#define COL_WALL_TOP UD_RGB(0, 99, 177)
+#define COL_WALL_BOT UD_RGB(0, 47, 110)
+#define COL_FRAME_ON UD_RGB(32, 32, 32)
+#define COL_FRAME_OFF UD_RGB(190, 190, 190)
+#define COL_TITLE_ON UD_RGB(255, 255, 255)
+#define COL_TITLE_OFF UD_RGB(242, 242, 242)
+#define COL_TEXT_ON UD_RGB(0, 0, 0)
+#define COL_TEXT_OFF UD_RGB(102, 102, 102)
+#define COL_BTN_HOVER UD_RGB(229, 229, 229)
+#define COL_BTN_CLOSE_HOVER UD_RGB(232, 17, 35)
+#define BTN_W 45
 
 typedef struct {
     ud_rect rects[MAX_DAMAGE];
@@ -75,6 +80,9 @@ static struct {
     ud_present_fn present;
     void *present_ctx;
     ud_anim_config_t anim;
+    const ud_font_t *font;
+    ud_window_t *hover_win;
+    int hover_kind; /* -1 нет, 0 close, 1 max, 2 min */
     ud_min_target_fn min_target;
     bool sw_cursor;
     int mx, my;
@@ -508,11 +516,33 @@ ud_window_t *udwm_create(const char *title, int client_w, int client_h, uint32_t
     return w;
 }
 
+/* TOPMOST-окна (панель задач, меню Пуск) всегда выше обычных. */
+static int win_tier(const ud_window_t *w)
+{
+    return (w->flags & UDWF_TOPMOST) ? 1 : 0;
+}
+
+static int tier_insert_pos(const ud_window_t *win)
+{
+    int i;
+    if (win_tier(win) == 0) {
+        for (i = 0; i < g_wm.n; i++)
+            if (win_tier(g_wm.order[i]))
+                return i;
+    }
+    return g_wm.n;
+}
+
 void udwm_add(ud_window_t *win, bool focus)
 {
+    int pos, i;
     if (!win || g_wm.n >= MAX_WINDOWS)
         return;
-    g_wm.order[g_wm.n++] = win;
+    pos = tier_insert_pos(win);
+    for (i = g_wm.n; i > pos; i--)
+        g_wm.order[i] = g_wm.order[i - 1];
+    g_wm.order[pos] = win;
+    g_wm.n++;
     if (focus && !(win->flags & UDWF_NOFOCUS))
         udwm_focus(win);
     /* Открытие: анимация по настройке (для всплывающих - fade/slide). */
@@ -628,16 +658,38 @@ ud_window_t *udwm_focused(void)
 void udwm_raise(ud_window_t *win)
 {
     int i = index_of(win);
+    int pos, j;
     if (i < 0)
         return;
     for (; i + 1 < g_wm.n; i++)
         g_wm.order[i] = g_wm.order[i + 1];
-    g_wm.order[g_wm.n - 1] = win;
+    g_wm.n--;
+    pos = tier_insert_pos(win);
+    for (j = g_wm.n; j > pos; j--)
+        g_wm.order[j] = g_wm.order[j - 1];
+    g_wm.order[pos] = win;
+    g_wm.n++;
 }
 
 int udwm_window_count(void)
 {
     return g_wm.n;
+}
+
+void udwm_foreach(void (*cb)(ud_window_t *win, void *ctx), void *ctx)
+{
+    ud_window_t *snap[MAX_WINDOWS];
+    int n = 0;
+    int i;
+    if (!cb)
+        return;
+    for (i = 0; i < g_wm.n && n < MAX_WINDOWS; i++) {
+        ud_window_t *w = g_wm.order[i];
+        if (w && !w->dead)
+            snap[n++] = w;
+    }
+    for (i = 0; i < n; i++)
+        cb(snap[i], ctx);
 }
 
 void udwm_destroy_all(void)
@@ -953,19 +1005,46 @@ void udwm_toggle_maximize(ud_window_t *w)
 /* Сборка кадра (damage-композитинг)                                   */
 /* ------------------------------------------------------------------ */
 
-static bool btn_hit(const ud_window_t *w, int kind, int x, int y)
+/* Прямоугольник кнопки заголовка по кадру f (kind: 0 close, 1 max, 2 min). */
+static ud_rect btn_rectf(ud_rect f, int b, int t, int kind)
+{
+    int right = f.x + f.w - b;
+    int idx = (kind == 0) ? 0 : (kind == 1) ? 1 : 2;
+    return ud_rect_make(right - (idx + 1) * BTN_W, f.y + b, BTN_W, t);
+}
+
+static ud_rect titlebar_rect(const ud_window_t *w)
 {
     ud_rect f = w->frame;
     int b = border_w(w);
-    int cy = f.y + b + UDWM_TITLE_H / 2;
-    int cx;
-    if (kind == 0)
-        cx = f.x + f.w - 14; /* close */
-    else if (kind == 1)
-        cx = f.x + f.w - 34; /* max */
-    else
-        cx = f.x + f.w - 54; /* min */
-    return x >= cx - 8 && x < cx + 8 && y >= cy - 8 && y < cy + 8;
+    return ud_rect_make(f.x + b, f.y + b, f.w - 2 * b, title_h(w));
+}
+
+static bool btn_hit(const ud_window_t *w, int kind, int x, int y)
+{
+    ud_rect r = btn_rectf(w->frame, border_w(w), title_h(w), kind);
+    return r.w > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+/* Глифы кнопок Windows 10: линия, квадрат, крест. */
+static void draw_btn_glyph(ud_painter_t *p, ud_rect r, int kind, ud_color c)
+{
+    int cx = r.x + r.w / 2;
+    int cy = r.y + r.h / 2;
+    if (kind == 2) {
+        ud_fill_rect(p, ud_rect_make(cx - 5, cy, 10, 1), c);
+    } else if (kind == 1) {
+        ud_fill_rect(p, ud_rect_make(cx - 5, cy - 5, 10, 2), c);
+        ud_fill_rect(p, ud_rect_make(cx - 5, cy - 3, 1, 8), c);
+        ud_fill_rect(p, ud_rect_make(cx + 4, cy - 3, 1, 8), c);
+        ud_fill_rect(p, ud_rect_make(cx - 5, cy + 4, 10, 1), c);
+    } else {
+        int i;
+        for (i = -4; i <= 3; i++) {
+            ud_fill_rect(p, ud_rect_make(cx + i, cy + i, 2, 2), c);
+            ud_fill_rect(p, ud_rect_make(cx + i, cy - i - 1, 2, 2), c);
+        }
+    }
 }
 
 static void wallpaper_paint(ud_painter_t *p)
@@ -1021,27 +1100,50 @@ static void draw_decor(ud_painter_t *p, ud_window_t *w, ud_rect f)
     int b = border_w(w);
     int t = title_h(w);
     uint32_t save = p->alpha;
-    ud_color title_c = (g_wm.focused == w) ? COL_TITLE_ON : COL_TITLE_OFF;
+    bool focused = (g_wm.focused == w);
+    ud_color title_c = focused ? COL_TITLE_ON : COL_TITLE_OFF;
+    ud_color frame_c = focused ? COL_FRAME_ON : COL_FRAME_OFF;
+    ud_color text_c = focused ? COL_TEXT_ON : COL_TEXT_OFF;
     p->alpha = save * w->opacity / 255u;
     if ((w->flags & UDWF_DECOR) == 0) {
         p->alpha = save;
         return;
     }
-    /* Тело кадра и заголовок (верхние углы скруглены телом). */
-    ud_fill_rounded(p, f, UDWM_RADIUS, COL_FRAME);
+    /* Рамка и светлая полоса заголовка в стиле Windows 10. */
+    ud_fill_rect(p, f, frame_c);
     {
         ud_rect bar = ud_rect_make(f.x + b, f.y + b, f.w - 2 * b, t);
-        ud_fill_rounded(p, bar, UDWM_RADIUS, title_c);
-        if (t > UDWM_RADIUS)
-            ud_fill_rect(p, ud_rect_make(bar.x, bar.y + UDWM_RADIUS,
-                                         bar.w, t - UDWM_RADIUS), title_c);
-    }
-    /* Кнопки заголовка. */
-    {
-        int cy = f.y + b + t / 2;
-        ud_fill_circle(p, f.x + f.w - 54, cy, 6, COL_BTN_MIN);
-        ud_fill_circle(p, f.x + f.w - 34, cy, 6, COL_BTN_MAX);
-        ud_fill_circle(p, f.x + f.w - 14, cy, 6, COL_BTN_CLOSE);
+        ud_fill_rect(p, bar, title_c);
+        /* Заголовок: текст слева от кнопок, обрезанный клипом полосы. */
+        if (g_wm.font && w->title[0] && bar.w > 3 * BTN_W + 24) {
+            ud_rect clip0 = p->clip;
+            ud_rect tc = ud_rect_make(bar.x + 10, bar.y,
+                                      bar.w - 10 - 3 * BTN_W, t);
+            int base = bar.y + (t - g_wm.font->height) / 2 +
+                       g_wm.font->baseline;
+            p->clip = rect_intersect(p->clip, tc);
+            ud_painter_text(p, bar.x + 10, base, w->title, g_wm.font,
+                            text_c, 1);
+            p->clip = clip0;
+        }
+        /* Плоские кнопки справа: залить при наведении, глиф поверх. */
+        {
+            int kind;
+            for (kind = 0; kind < 3; kind++) {
+                ud_rect br = btn_rectf(f, b, t, kind);
+                bool hov = (g_wm.hover_win == w && g_wm.hover_kind == kind);
+                ud_color glyph = text_c;
+                if (hov) {
+                    if (kind == 0) {
+                        ud_fill_rect(p, br, COL_BTN_CLOSE_HOVER);
+                        glyph = UD_RGB(255, 255, 255);
+                    } else {
+                        ud_fill_rect(p, br, COL_BTN_HOVER);
+                    }
+                }
+                draw_btn_glyph(p, br, kind, glyph);
+            }
+        }
     }
     p->alpha = save;
 }
@@ -1052,6 +1154,7 @@ static void draw_warped(ud_painter_t *p, ud_window_t *w)
     int bdr = border_w(w);
     int th = title_h(w);
     ud_color title_c = (g_wm.focused == w) ? COL_TITLE_ON : COL_TITLE_OFF;
+    ud_color frame_c = (g_wm.focused == w) ? COL_FRAME_ON : COL_FRAME_OFF;
     int y;
     if (has_shadow(w))
         ud_draw_soft_shadow(p, b, UDWM_RADIUS, 18, 120u * w->opacity / 255u);
@@ -1079,7 +1182,7 @@ static void draw_warped(ud_painter_t *p, ud_window_t *w)
             drow = g_wm.back.px + (size_t)y * (size_t)g_wm.back.stride;
             if (fr < th + bdr) {
                 if (fc < bdr || fc >= w->frame.w - bdr || fr < bdr)
-                    src = ud_premul(COL_FRAME);
+                    src = ud_premul(frame_c);
                 else
                     src = ud_premul(title_c);
                 drow[drow_off] = ud_over_alpha(drow[drow_off], src, (int)w->opacity);
@@ -1088,7 +1191,7 @@ static void draw_warped(ud_painter_t *p, ud_window_t *w)
                 int ccw = w->frame.w - 2 * bdr;
                 int sx = ccw > 0 ? (fc - bdr) * w->surf.w / ccw : 0;
                 if (fc < bdr || fc >= w->frame.w - bdr) {
-                    src = ud_premul(COL_FRAME);
+                    src = ud_premul(frame_c);
                 } else if (cr >= 0 && cr < w->surf.h && sx >= 0 && sx < w->surf.w) {
                     src = w->surf.px[(size_t)cr * (size_t)w->surf.stride + sx];
                 } else {
@@ -1283,6 +1386,29 @@ static void handle_motion_to(int x, int y)
         return;
     }
     target = window_at(x, y);
+    {
+        /* Hover кнопок заголовка: перерисовать полосу при смене. */
+        ud_window_t *hw = NULL;
+        int hk = -1;
+        if (target && (target->flags & UDWF_DECOR)) {
+            int k;
+            for (k = 0; k < 3; k++) {
+                if (btn_hit(target, k, x, y)) {
+                    hw = target;
+                    hk = k;
+                    break;
+                }
+            }
+        }
+        if (hw != g_wm.hover_win || hk != g_wm.hover_kind) {
+            if (g_wm.hover_win && !g_wm.hover_win->dead)
+                udwm_damage(titlebar_rect(g_wm.hover_win));
+            g_wm.hover_win = hw;
+            g_wm.hover_kind = hk;
+            if (hw)
+                udwm_damage(titlebar_rect(hw));
+        }
+    }
     if (target) {
         ud_point_t cp = udwm_to_client(target, x, y);
         ud_mouse_event_t e;
@@ -1589,6 +1715,11 @@ void udwm_set_anim_config(const ud_anim_config_t *cfg)
 {
     if (cfg)
         g_wm.anim = *cfg;
+}
+
+void udwm_set_font(const ud_font_t *font)
+{
+    g_wm.font = font;
 }
 
 void udwm_set_minimize_target(ud_min_target_fn fn)

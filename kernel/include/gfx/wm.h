@@ -120,9 +120,9 @@ enum {
 };
 #define UDWF_NORMAL (UDWF_DECOR | UDWF_RESIZE)
 
-#define UDWM_TITLE_H 28
+#define UDWM_TITLE_H 32
 #define UDWM_BORDER 2
-#define UDWM_RADIUS 10
+#define UDWM_RADIUS 0
 #define UDWM_SHADOW_MARGIN 28
 
 enum { UDMOUSE_MOVE = 1, UDMOUSE_DOWN = 2, UDMOUSE_UP = 3, UDMOUSE_WHEEL = 4 };
@@ -234,6 +234,8 @@ int udwm_init(int width, int height, ud_present_fn present, void *present_ctx);
 void udwm_shutdown(void);
 int udwm_screen_w(void);
 int udwm_screen_h(void);
+typedef struct ud_font ud_font_t; /* gfx/ssfn.h */
+void udwm_set_font(const ud_font_t *font);
 void udwm_set_anim_config(const ud_anim_config_t *cfg);
 void udwm_set_minimize_target(ud_min_target_fn fn);
 void udwm_set_software_cursor(bool on);
@@ -256,6 +258,8 @@ void udwm_restore(ud_window_t *win);
 void udwm_toggle_maximize(ud_window_t *win);
 int udwm_window_count(void);
 void udwm_destroy_all(void);
+/* Перечисление живых окон снизу вверх; снимок списка на момент вызова. */
+void udwm_foreach(void (*cb)(ud_window_t *win, void *ctx), void *ctx);
 void udwm_damage_all(void);
 void udwm_damage(ud_rect screen_rect);
 
