@@ -21,7 +21,10 @@
 #define toupper(c)  (((c) >= 'a' && (c) <= 'z') ? ((c) - ('a' - 'A')) : (c))
 #define sys_mbox_valid(mbox)        (((mbox) != NULL) && (*(mbox) != NULL))
 
-/* Реализация atoi для преобразования портов/строк в числа */
+/* Реализация atoi для преобразования портов/строк в числа.
+   Если кернельный <stdlib.h> уже подключён, берём внешнюю реализацию оттуда,
+   иначе static inline конфликтовала бы с её декларацией. */
+#ifndef STDLIB_H
 static inline int atoi(const char *s) {
     if (!s) return 0;
     int res = 0, sign = 1;
@@ -34,6 +37,7 @@ static inline int atoi(const char *s) {
     }
     return res * sign;
 }
+#endif /* STDLIB_H */
 
 /* =====================================================================
  *  FALLBACK КОДОВ ОШИБОК ERRNO

@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stb.h>
 #include <scheduler/scheduler.h>
 
@@ -197,9 +199,9 @@ static err_t tap_link_output(struct netif *nif, struct pbuf *p) {
 static err_t tap_init(struct netif *nif) {
     nif->mtu = 1500;
     nif->hwaddr_len = 6;
+    /* У lwIP имя интерфейса — ровно 2 символа без NUL, NUL писать некуда. */
     nif->name[0] = 't';
     nif->name[1] = 'a';
-    nif->name[2] = 0;
     nif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHERNET;
     nif->output = etharp_output;
     return ERR_OK;
@@ -209,7 +211,7 @@ static void tap_ensure_init(void) {
     if (s_tap_init_done)
         return;
     s_tap_init_done = true;
-    char want[][3] = {"tap", "tun"};
+    char want[][4] = {"tap", "tun"};
     for (int w = 0; w < 2; w++) {
         for (int i = 0; i < TAP_MAX_INTERFACES; i++) {
             tap_interface_t *t = &s_taps[i];
