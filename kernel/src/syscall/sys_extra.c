@@ -3147,22 +3147,19 @@ int64_t sys_mount_family(struct process *p, uint64_t nr, uint64_t a1, uint64_t a
         }
         if (!fstype[0])
             return -EINVAL;
-        /* псевдо-ФС без драйвера: создаём точку монтирования (proc обрабатывается в open) */
-        if (!strcmp(fstype, "tmpfs") || !strcmp(fstype, "proc") ||
-            !strcmp(fstype, "sysfs") || !strcmp(fstype, "devpts") ||
-            !strcmp(fstype, "ramfs")) {
+        /* tmpfs/ramfs: настоящий in-memory драйвер (vfs_tmpfs.c) */
+        if (!strcmp(fstype, "tmpfs") || !strcmp(fstype, "ramfs")) {
             r = mount_ensure_dir(atgt);
             if (r < 0)
                 return r;
-            type_arg = NULL;
-            (void)type_arg;
-            /* пробуем настоящий драйвер, если зарегистрирован */
-            {
-                const char *save = fstype[0] ? fstype : NULL;
-                int mr = vfs_mount(asrc, atgt, save, mflags, data[0] ? data : NULL);
-                (void)mr; /* tmpfs-эмуляция через каталог уже достаточна */
-            }
-            return 0;
+            r = vfs_mount(asrc, atgt, fstype, mflags, data[0] ? data : NULL);
+            return r;
+        }
+        /* proc/sysfs/devpts: драйвера нет - точка монтирования-каталог
+           (proc-файлы отдаёт open-обработчик /proc/*) */
+        if (!strcmp(fstype, "proc") || !strcmp(fstype, "sysfs") ||
+            !strcmp(fstype, "devpts")) {
+            return mount_ensure_dir(atgt);
         }
         return vfs_mount(asrc, atgt, fstype, (uint32_t)a4, data[0] ? data : NULL);
     }

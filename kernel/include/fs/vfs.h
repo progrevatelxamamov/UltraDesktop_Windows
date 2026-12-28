@@ -242,6 +242,8 @@ struct vfs_fs_type {
 extern struct vfs_fs_type vfs_fs_devfs_type;
 extern struct vfs_fs_type vfs_fs_ext4_type;
 extern struct vfs_fs_type vfs_fs_fat_type;
+extern struct vfs_fs_type vfs_fs_tmpfs_type;
+extern struct vfs_fs_type vfs_fs_ramfs_type;
 
 typedef void (*vfs_mount_cb_t)(const char *source, const char *target,
                                const char *fstype, uint32_t flags, void *ctx);
