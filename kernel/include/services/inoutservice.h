@@ -152,6 +152,11 @@ void inout_device_unregister(inout_device_t *dev);
 /* Отправка события из драйвера (IRQ-safe) */
 void inout_push_event(inout_device_t *dev, uint16_t type, uint16_t code, int32_t value);
 
+/* Разослать текущее состояние Caps/Num/Scroll Lock всем клавиатурам
+   (вызывать после назначения dev->set_leds, чтобы новая клавиатура сразу
+   показала актуальные индикаторы). Байт - биты INOUT_MOD_*. */
+void inout_leds_broadcast(void);
+
 /* Чтение событий из центрального кольцевого буфера */
 bool inout_pop_event(inout_event_t *out_ev);
 

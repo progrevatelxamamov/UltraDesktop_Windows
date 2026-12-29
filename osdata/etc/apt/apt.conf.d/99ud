@@ -1,0 +1,4 @@
+// UltraDesktop: пользователя _apt в образе нет, качаем от root.
+APT::Sandbox::User "root";
+Acquire::http::Timeout "30";
+Acquire::https::Timeout "30";

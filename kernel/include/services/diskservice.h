@@ -16,7 +16,8 @@ typedef enum {
     DISK_TYPE_NVME,       /* nvme0n1...     */
     DISK_TYPE_VIRTIO,     /* vda, vdb...    */
     DISK_TYPE_IDE,        /* hda, hdb...    */
-    DISK_TYPE_RAMDISK     /* ram0, ram1...  */
+    DISK_TYPE_RAMDISK,    /* ram0, ram1...  */
+    DISK_TYPE_USB         /* USB-накопитель: те же sd-имена, что SATA (как в Linux) */
 } disk_type_t;
 
 typedef struct disk disk_t;

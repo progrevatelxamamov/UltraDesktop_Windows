@@ -53,6 +53,7 @@ static void generate_disk_name(disk_type_t type, char *out, size_t max) {
     switch (type) {
     case DISK_TYPE_SATA:
     case DISK_TYPE_IDE:
+    case DISK_TYPE_USB:
         if (g_sata_idx < 26) {
             stbsp_snprintf(out, max, "sd%c", 'a' + (char)g_sata_idx);
         } else {

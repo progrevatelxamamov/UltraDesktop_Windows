@@ -415,6 +415,8 @@ bool ps2_init(void) {
     s_kbd_dev = inout_device_register(INOUT_DEV_KEYBOARD, "Standard PS/2 Keyboard", NULL);
     if (s_kbd_dev) {
         s_kbd_dev->set_leds = ps2_kbd_led_callback;
+        /* Сразу показать уже включённые Caps/Num/Scroll (могли нажать до нас). */
+        inout_leds_broadcast();
     }
 
     s_mouse_dev = inout_device_register(INOUT_DEV_MOUSE, "Standard PS/2 Mouse", NULL);
