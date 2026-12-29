@@ -2439,6 +2439,9 @@ xhci_get_tt(xhci_t *const xhci, const usb_speed speed,
 		*tt = hubaddr;
 		*tt_port = hubport;
 	}
+	if (hubaddr)
+		kprintf(0, "[xhci] TT: устройство speed=%d за хабом %d порт %d -> TT %d порт %d\r\n",
+			(int)speed, hubaddr, hubport, *tt, *tt_port);
 	return *tt != 0;
 }
 
@@ -3182,7 +3185,11 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
     for (int hi = 0; hi < nh; ++hi) {
         usbdev_t *dev = controller->set_address(controller, hints[hi],
                                                 port, hubdev->address);
-        if (!dev) continue;
+        if (!dev) {
+            kprintf(0, "[xhci] хаб %d порт %d: set_address(speed=%d) не удался\r\n",
+                    hubdev->address, port, (int)hints[hi]);
+            continue;
+        }
         kprintf(0, "[xhci] адресовано (слот %d, скорость %d, хаб %d порт %d)\r\n",
                 dev->address, (int)hints[hi], hubdev->address, port);
 
