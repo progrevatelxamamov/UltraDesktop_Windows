@@ -342,11 +342,11 @@ static int dpcd_once(int port, bool wr, uint32_t addr, uint8_t *buf, int len) {
     return chunk;
 }
 
-static int dpcd_read_full(int port, uint32_t addr, uint8_t *buf, int len) {
+static int dpcd_read_tries(int port, uint32_t addr, uint8_t *buf, int len, int tries) {
     int done = 0;
     while (done < len) {
         int r = -1;
-        for (int t = 0; t < 8 && r < 0; t++) {
+        for (int t = 0; t < tries && r < 0; t++) {
             r = dpcd_once(port, false, addr + (uint32_t)done, buf + done, len - done);
             if (r == -2)
                 ms_spin(1);
@@ -356,6 +356,10 @@ static int dpcd_read_full(int port, uint32_t addr, uint8_t *buf, int len) {
         done += r;
     }
     return 0;
+}
+
+static int dpcd_read_full(int port, uint32_t addr, uint8_t *buf, int len) {
+    return dpcd_read_tries(port, addr, buf, len, 8);
 }
 
 static int dpcd_write_full(int port, uint32_t addr, const uint8_t *buf, int len) {
@@ -843,7 +847,7 @@ static void bb_sda(int hi) {
 static int bb_sda_in(void) { return (int)((mmio_read(bb_reg) >> 12) & 1u); }
 static void bb_scl_release(void) { /* SCL hi + ожидание освобождения линии слейвом */
     bb_scl(1);
-    for (int i = 0; i < 20000; i++)
+    for (int i = 0; i < 1200; i++)
         if (mmio_read(bb_reg) & (1u << 4))
             break;
 }
@@ -913,9 +917,20 @@ static int hdmi_ddc_gpio(int port) {
     return -1;
 }
 
-static bool hdmi_edid_read(int gpio_pin, uint8_t *edid, int cap, int *nblocks_out) {
+static int g_ddc_gen_now;
+static int g_ddc_dead_gen[16]; /* поколение cold-раунда, в котором пин уже сдох */
+
+static bool hdmi_edid_read_raw(int gpio_pin, uint8_t *edid, int cap, int *nblocks_out) {
     static const uint8_t magic[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
     bb_reg = 0xC5010u + (uint32_t)gpio_pin * 4u; /* PCH_DISPLAY_BASE + GPIO */
+    {
+        uint32_t gv = mmio_read(bb_reg);
+        if (gv == 0 || gv == 0xFFFFFFFFu) {
+            kprintf(0, "[intel] HDMI EDID: GPIO %d регистр %05x мёртв (%08x) - пины недоступны\r\n",
+                    gpio_pin, (unsigned)bb_reg, gv);
+            return false;
+        }
+    }
     bb_dir(1, 1);
     *nblocks_out = 0;
     for (int blk = 0; blk < 2; blk++) {
@@ -952,6 +967,15 @@ static bool hdmi_edid_read(int gpio_pin, uint8_t *edid, int cap, int *nblocks_ou
         }
     }
     return *nblocks_out >= 1;
+}
+
+static bool hdmi_edid_read(int gpio_pin, uint8_t *edid, int cap, int *nblocks_out) {
+    if (gpio_pin >= 0 && gpio_pin < 16 && g_ddc_dead_gen[gpio_pin] == g_ddc_gen_now)
+        return false; /* в этом раунде пин уже пробовали - не жжём время заново */
+    bool ok = hdmi_edid_read_raw(gpio_pin, edid, cap, nblocks_out);
+    if (!ok && gpio_pin >= 0 && gpio_pin < 16)
+        g_ddc_dead_gen[gpio_pin] = g_ddc_gen_now;
+    return ok;
 }
 
 static bool hdmi_edid_probe(int gpio_pin) {
@@ -1694,8 +1718,8 @@ static bool cold_try_dp(int port) {
     char pname[8];
     uint8_t maxrate = 0, maxlane = 0;
     stbsp_snprintf(pname, sizeof(pname), "%c", 'A' + port);
-    if (dpcd_read_full(port, 0x001, &maxrate, 1) != 0 ||
-        dpcd_read_full(port, 0x002, &maxlane, 1) != 0) {
+    if (dpcd_read_tries(port, 0x001, &maxrate, 1, 2) != 0 ||
+        dpcd_read_tries(port, 0x002, &maxlane, 1, 2) != 0) {
         kprintf(0, "[intel] порт %s: DP-синк по AUX не отвечает (DPCD недоступен)\r\n", pname);
         return false;
     }
@@ -1752,6 +1776,7 @@ static bool cold_try_hdmi(int port) {
         kprintf(0, "[intel] порт %s: DDC-пины HDMI для этого порта не известны (ver %d)\r\n", pname, g_ver);
         return false;
     }
+    kprintf(0, "[intel] порт %s: пробую HDMI EDID (DDC GPIO %d)\r\n", pname, gpio);
     uint8_t edid[256];
     int nblocks = 0;
     if (!hdmi_edid_read(gpio, edid, sizeof(edid), &nblocks)) {
@@ -1811,8 +1836,8 @@ static bool cold_try_tc(int tc) {
     stbsp_snprintf(pname, sizeof(pname), "TC%d", tc + 1);
     wells_on(port); /* DDI + AUX wells (idx=port: TC1=3=порт D=AUX USBC1) */
     uint8_t maxrate = 0, maxlane = 0;
-    if (dpcd_read_full(port, 0x001, &maxrate, 1) != 0 ||
-        dpcd_read_full(port, 0x002, &maxlane, 1) != 0) {
+    if (dpcd_read_tries(port, 0x001, &maxrate, 1, 2) != 0 ||
+        dpcd_read_tries(port, 0x002, &maxlane, 1, 2) != 0) {
         kprintf(0, "[intel] порт %s: DP-синк по AUX не отвечает (не DP alt-mode?)\r\n", pname);
         return false;
     }
@@ -1872,6 +1897,7 @@ static bool port_busy_by_gop(int port) {
 
 /* Поднять второй выход: combo DP/HDMI на транскодере B, затем USB-C TC. */
 static bool cold_second_output(void) {
+    g_ddc_gen_now++; /* новый раунд: мёртвые DDC-пины пробуем снова */
     for (int port = 1; port <= 2; port++) {
         wells_on(port);
         if (cold_try_dp(port))
