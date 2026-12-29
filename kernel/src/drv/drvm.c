@@ -5,6 +5,7 @@
 #include <drv/drvm.h>
 #include <klog.h>
 #include <scheduler/scheduler.h>
+#include <string.h>
 
 #define DRIVERS_MAX_COUNT (DRV_DEVICES_MAX_COUNT * 2)
 
@@ -72,6 +73,51 @@ bool first_init = true;
 static bool dev_tombstoned(const device_t *dev) {
     return dev->state == DEV_STATE_FAILED &&
            dev->probe_attempts >= DRV_PROBE_MAX_ATTEMPTS;
+}
+
+/* Попытки проб по идентичности устройства (vendor+product+BDF).
+   Нужен, потому что pdupdate при флаппинге скана пересоздаёт device_t
+   с memset-ом: probe_attempts в записи обнуляется, и tombstone по
+   записи не срабатывает - на двухкарточном ноуте это давало бесконечный
+   "Driver probe and start: intel-i915" каждые 2 секунды из rescan-потока. */
+#define PROBE_GUARD_COUNT 32
+#define PROBE_GUARD_MAX_FAILURES 3
+#define PROBE_GUARD_MAX_PROBES 16
+
+typedef struct {
+    uint16_t vendor, product;
+    uint8_t bus, slot, func;
+    uint8_t probes, failures;
+    bool used, logged;
+} probe_guard_t;
+
+static probe_guard_t probe_guards[PROBE_GUARD_COUNT];
+
+static probe_guard_t *probe_guard_for(const device_t *dev, bool create) {
+    if (dev->bus != BUS_PCI)
+        return NULL;
+    probe_guard_t *free_slot = NULL;
+    for (int i = 0; i < PROBE_GUARD_COUNT; i++) {
+        probe_guard_t *g = &probe_guards[i];
+        if (!g->used) {
+            if (!free_slot)
+                free_slot = g;
+            continue;
+        }
+        if (g->vendor == dev->vendor_id && g->product == dev->product_id &&
+            g->bus == dev->bus_num && g->slot == dev->slot && g->func == dev->func)
+            return g;
+    }
+    if (!create || !free_slot)
+        return NULL;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->vendor = dev->vendor_id;
+    free_slot->product = dev->product_id;
+    free_slot->bus = dev->bus_num;
+    free_slot->slot = dev->slot;
+    free_slot->func = dev->func;
+    free_slot->used = true;
+    return free_slot;
 }
 
 void register_driver(driver_t *drv) {
@@ -148,6 +194,20 @@ void match_driver(device_t *dev) {
        дубли регистраций от побочных эффектов проб. Передёргивание создаёт
        свежий UNINIT-девайс в pdupdate (счётчик сброшен memset-ом). */
     if (dev_tombstoned(dev)) return;
+    {
+        probe_guard_t *g = probe_guard_for(dev, false);
+        if (g && (g->failures >= PROBE_GUARD_MAX_FAILURES ||
+                  g->probes >= PROBE_GUARD_MAX_PROBES)) {
+            if (!g->logged) {
+                g->logged = true;
+                klog_loginfo("Driver probe tombstoned (guard, probes %u failures %u): %s\n\r",
+                             g->probes, g->failures, dev->name);
+            }
+            dev->state = DEV_STATE_FAILED;
+            return;
+        }
+    }
+    probe_guard_t *guard = probe_guard_for(dev, true);
 
     for (uint64_t i = 0; i < DRIVERS_MAX_COUNT; i++) {
         driver_t *driverc = drivers[i];
@@ -161,6 +221,7 @@ void match_driver(device_t *dev) {
 
         bool failed = false;
 
+        if (guard) guard->probes++;
         klog_loginfo("Driver probe and start: %s\n\r", driverc->name);
         if (dev->ops) {
             if (dev->ops->probe && dev->ops->probe(dev) != 0) {
@@ -173,6 +234,7 @@ void match_driver(device_t *dev) {
                 } else {
                     dev->state = DEV_STATE_STARTED;
                     dev->probe_attempts = 0;
+                    if (guard) guard->failures = 0;
                 }
             }
         } else {
@@ -186,6 +248,10 @@ void match_driver(device_t *dev) {
                 klog_loginfo("Driver probe tombstoned (no more retries): %s\n\r",
                              dev->name);
             dev->probe_attempts++;
+            if (guard) {
+                guard->failures++;
+                dev->probe_attempts = guard->failures;
+            }
             dev->state  = DEV_STATE_FAILED;
             dev->ops    = NULL;
             dev->priv   = NULL;

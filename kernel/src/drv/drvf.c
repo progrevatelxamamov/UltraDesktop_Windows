@@ -354,8 +354,20 @@ void pdupdate(void)
                 break;
             }
         }
-        if (alive)
+        if (alive) {
+            d->absent_scans = 0;
             continue;
+        }
+
+        /* Устройство временно не видно в скане (D3cold-флаппинг на
+           двухкарточных ноутах): не сносим запись сразу, иначе rescan
+           пересоздаёт девайс с memset-ом и проба уходит в бесконечную
+           серию "Driver probe and start" (см. guard в drvm.c). */
+        if (++d->absent_scans < 3)
+            continue;
+
+        klog_loginfo("PCI device removed after missed scans: %s (state %d, attempts %u)\n\r",
+                     d->name, (int)d->state, d->probe_attempts);
 
         if (d->ops) {
             if (d->state == DEV_STATE_STARTED && d->ops->stop)

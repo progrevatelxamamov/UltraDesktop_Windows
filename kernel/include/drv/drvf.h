@@ -68,6 +68,7 @@ typedef struct device_struct {
 
     struct device_struct *parent;
     int refcount;
+    uint8_t absent_scans;  /* пропущенных сканов подряд в pdupdate (grace-период) */
     uint8_t probe_attempts; /* проваленных проб подряд (для лимита ретраев drvm) */
 } device_t;
 

@@ -36,6 +36,10 @@
 #include <mm/malloc.h>
 #include <mm/pmm.h>
 #include <errno.h>
+#include <scheduler/scheduler.h>
+#include <uacpi/namespace.h>
+#include <uacpi/notify.h>
+#include <uacpi/types.h>
 
 extern struct limine_framebuffer *boot_framebuffer(void);
 extern struct limine_framebuffer *boot_framebuffer_n(int n);
@@ -232,7 +236,8 @@ static void wells_on(int port) {
         pw_on(0x45440u, port, "aux-io"); /* ICL_PWR_WELL_CTL_AUX1: AUX_A=0.. */
     } else {
         pw_on(0x45400u, port == 0 ? 1 : port + 1, "ddi-io"); /* SKL CTL1: B=2, C=3 */
-        pw_on(0x45400u, 15, "pw2");                          /* SKL PW_2: AUX B/C */
+        pw_on(0x45400u, 15, "pw2");                          /* SKL PW_2: AUX C..F */
+        pw_on(0x45400u, 14, "pw1");                          /* SKL PW_1: AUX A/B (без неё AUX B мёртв) */
     }
 }
 
@@ -252,6 +257,15 @@ static void aux_unpack_bytes(uint32_t w, uint8_t *b, int n) {
 }
 
 /* >=1: байт ответа получено (включая статус-байт), -1: таймаут/ошибка */
+static void aux_fail_log(int port, const char *what, uint32_t st) {
+    static uint8_t fails[8];
+    if (port < 0 || port >= 8)
+        return;
+    if (fails[port]++ >= 3)
+        return;
+    kprintf(0, "[intel] AUX порт %d: %s (CTL=%08x)\r\n", port, what, st);
+}
+
 static int aux_xfer(int port, const uint8_t *send, int send_len, uint8_t *recv, int recv_cap) {
     uint32_t ctl = 0x64010u + (uint32_t)port * 0x100u;
     uint32_t data = 0x64014u + (uint32_t)port * 0x100u;
@@ -259,8 +273,10 @@ static int aux_xfer(int port, const uint8_t *send, int send_len, uint8_t *recv, 
     int guard = 0;
     while ((st & (1u << 31)) && guard++ < 100000)
         st = mmio_read(ctl);
-    if (st & (1u << 31))
+    if (st & (1u << 31)) {
+        aux_fail_log(port, "движок занят чужим обменом", st);
         return -1; /* движок занят чужим обменом - не трогаем */
+    }
     for (int i = 0; i < 5; i++)
         mmio_write(data + (uint32_t)i * 4u, aux_pack_bytes(send + i * 4, send_len - i * 4));
     uint32_t v;
@@ -278,11 +294,15 @@ static int aux_xfer(int port, const uint8_t *send, int send_len, uint8_t *recv, 
     st = mmio_read(ctl);
     while ((st & (1u << 31)) && guard++ < 300000)
         st = mmio_read(ctl);
-    if (st & (1u << 31))
+    if (st & (1u << 31)) {
+        aux_fail_log(port, "таймаут ожидания SEND_BUSY", st);
         return -1; /* завис: поля при SEND_BUSY менять нельзя */
+    }
     mmio_write(ctl, st | (1u << 30) | (1u << 29) | (1u << 28) | (1u << 25));
-    if (st & ((1u << 28) | (1u << 25)))
+    if (st & ((1u << 28) | (1u << 25))) {
+        aux_fail_log(port, "таймаут/ошибка приёма", st);
         return -1; /* timeout / receive error */
+    }
     int n = (int)((st >> 20) & 0x1F);
     if (n > 20 || n > recv_cap)
         return -1;
@@ -1840,6 +1860,65 @@ static bool cold_second_output(void) {
 }
 
 
+/* --- ACPI hotplug: Notify() о подключении монитора (uACPI) ---
+   Монитор, воткнутый после загрузки, пробуем поднять отдельным потоком:
+   сам notify-хендлер только ставит флаг (контекст uACPI не место для
+   длинных MMIO-циклов). Фильтр: значение 0x80 (стандартный display
+   hotplug) или имя узла дисплейного устройства. */
+static volatile int g_acpi_display_hotplug;
+
+static uacpi_status intel_acpi_notify(uacpi_handle ctx, uacpi_namespace_node *node,
+                                      uacpi_u64 value) {
+    (void)ctx;
+    bool displayish = (value == 0x80);
+    char nbuf[5];
+    memcpy(nbuf, uacpi_namespace_node_name(node).text, 4);
+    nbuf[4] = '\0';
+    if (!displayish) {
+        displayish = strncmp(nbuf, "VGA", 3) == 0 || strcmp(nbuf, "GFX0") == 0 ||
+                     strcmp(nbuf, "GFX1") == 0 || strcmp(nbuf, "IGPU") == 0 ||
+                     strcmp(nbuf, "DISP") == 0;
+    }
+    if (displayish) {
+        kprintf(0, "[intel] ACPI notify %s val=%llu - монитор подключён?\r\n",
+                nbuf, (unsigned long long)value);
+        g_acpi_display_hotplug = 1;
+    }
+    return UACPI_STATUS_OK;
+}
+
+static void intel_hotplug_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        sched_sleep_ms(250);
+        if (!g_acpi_display_hotplug)
+            continue;
+        g_acpi_display_hotplug = 0;
+        if (g_second_own || g_nfb >= 2)
+            continue; /* второй выход уже поднят */
+        kprintf(0, "[intel] ACPI hotplug: пробую поднять второй выход\r\n");
+        cold_second_output();
+    }
+}
+
+static bool g_acpi_hotplug_started;
+
+static void intel_acpi_hotplug_init(void) {
+    if (g_acpi_hotplug_started)
+        return;
+    uacpi_namespace_node *root = uacpi_namespace_root();
+    if (!root)
+        return;
+    uacpi_status st = uacpi_install_notify_handler(root, intel_acpi_notify, NULL);
+    if (uacpi_unlikely_error(st)) {
+        kprintf(0, "[intel] uACPI notify handler не встал: %u\r\n", (unsigned)st);
+        return;
+    }
+    g_acpi_hotplug_started = true;
+    sched_spawn(intel_hotplug_thread, NULL, 0);
+    kprintf(0, "[intel] uACPI hotplug handler установлен (Notify -> второй выход)\r\n");
+}
+
 static int intel_probe(device_t *dev) {
     if (dev->vendor_id != 0x8086) return -1;
     if (g_probed && g_devid == dev->product_id)
@@ -1900,6 +1979,7 @@ static int intel_probe(device_t *dev) {
         ensure_plane(i, g_fb[i]);
     }
     g_probed = true;
+    intel_acpi_hotplug_init(); /* монитор могут воткнуть уже после загрузки */
     kprintf(0, "[intel] %04x (%s): выходов %d (первый %ux%u %s)\r\n",
             g_devid, g_gen8plus ? "Gen8+" : "GOP-only", g_nfb,
             (unsigned)g_fb[0]->width, (unsigned)g_fb[0]->height,
