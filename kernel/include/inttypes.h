@@ -33,4 +33,11 @@
 #define PRIo32 "o"
 #define PRIo64 "lo"
 
+#define PRIdPTR "ld"
+#define PRIiPTR "li"
+#define PRIuPTR "lu"
+#define PRIxPTR "lx"
+#define PRIXPTR "lX"
+#define PRIoPTR "lo"
+
 #endif

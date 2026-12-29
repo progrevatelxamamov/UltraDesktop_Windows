@@ -41,6 +41,7 @@ static ud_output_t g_out[UD_MAX_OUTPUTS];
 static int g_out_count;
 static struct limine_framebuffer *g_fb;
 static bool g_fast_bgra;
+static bool g_mirror; /* второй выход - масштабированная копия первого */
 
 /* Шрифт SSFN 2.0: внешний osdata/fonts/default.sfn (SFN2) или встроенный. */
 static ud_font_t g_font;
@@ -169,12 +170,78 @@ static void present_output(const ud_output_t *o, const ud_surface *back,
     }
 }
 
+/* Зеркалирование: повреждённый кусок первого экрана масштабируется
+ * (nearest) на второй выход - дублирование экрана монитор-в-монитор. */
+static void present_mirror_output(const ud_output_t *dst,
+                                  const ud_surface *back, ud_rect rect)
+{
+    const ud_output_t *srcm = &g_out[0];
+    int sx0, sx1, sy0, sy1, dx0, dx1, dy0, dy1, x, y;
+    if (g_out_count < 2 || dst != &g_out[1])
+        return;
+    sx0 = imax(rect.x, srcm->xoff);
+    sx1 = imin(rect.x + rect.w, srcm->xoff + srcm->w);
+    sy0 = imax(rect.y, 0);
+    sy1 = imin(rect.y + rect.h, srcm->h);
+    if (sx1 <= sx0 || sy1 <= sy0)
+        return;
+    dx0 = (sx0 - srcm->xoff) * dst->w / srcm->w;
+    dx1 = imax(dx0 + 1, (sx1 - srcm->xoff) * dst->w / srcm->w);
+    dy0 = sy0 * dst->h / srcm->h;
+    dy1 = imax(dy0 + 1, sy1 * dst->h / srcm->h);
+    if (dx1 > dst->w)
+        dx1 = dst->w;
+    if (dy1 > dst->h)
+        dy1 = dst->h;
+    for (y = dy0; y < dy1; y++) {
+        int src_y = sy0 + (y - dy0) * (sy1 - sy0) / (dy1 - dy0);
+        const uint32_t *srow = back->px + (size_t)src_y * (size_t)back->stride;
+        uint32_t *drow = (uint32_t *)((uint8_t *)dst->mem +
+                                      (size_t)y * (size_t)dst->pitch);
+        for (x = dx0; x < dx1; x++) {
+            int src_x = sx0 + (x - dx0) * (sx1 - sx0) / (dx1 - dx0);
+            uint32_t p = srow[src_x];
+            if (dst->ea || dst->bgra || g_fast_bgra) {
+                drow[x] = p | 0xFF000000u;
+            } else if (dst->swaprb) {
+                drow[x] = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) |
+                          ((p >> 16) & 0xFFu) | 0xFF000000u;
+            } else if (g_fb) {
+                drow[x] = fb_channel((p >> 16) & 0xFFu, g_fb->red_mask_size,
+                                     g_fb->red_mask_shift)
+                       | fb_channel((p >> 8) & 0xFFu, g_fb->green_mask_size,
+                                    g_fb->green_mask_shift)
+                       | fb_channel(p & 0xFFu, g_fb->blue_mask_size,
+                                    g_fb->blue_mask_shift);
+            } else {
+                drow[x] = p | 0xFF000000u;
+            }
+        }
+    }
+}
+
 static void present_all(void *ctx, const ud_surface *back, ud_rect rect)
 {
     int i;
     (void)ctx;
-    for (i = 0; i < g_out_count; i++)
-        present_output(&g_out[i], back, rect);
+    for (i = 0; i < g_out_count; i++) {
+        if (g_mirror && i == 1)
+            present_mirror_output(&g_out[i], back, rect);
+        else
+            present_output(&g_out[i], back, rect);
+    }
+}
+
+void udgfx_set_mirror(bool on)
+{
+    if (g_out_count < 2)
+        on = false;
+    g_mirror = on;
+}
+
+bool udgfx_mirror(void)
+{
+    return g_mirror;
 }
 
 /* Выходы: NVIDIA-экраны, если зажжены, иначе кадр Limine. */
@@ -264,6 +331,14 @@ static int init_wm_for_outputs(int count)
     }
     if (udwm_init(w, h, present_all, NULL) != 0)
         return -1;
+    {
+        ud_rect mons[UD_MAX_OUTPUTS];
+        int mi;
+        for (mi = 0; mi < count; mi++)
+            mons[mi] = ud_rect_make(g_out[mi].xoff, 0, g_out[mi].w,
+                                    g_out[mi].h);
+        udwm_set_monitors(mons, count);
+    }
     udwm_set_font(&g_font);
     udshell_set_font(&g_font);
     udshell_attach();

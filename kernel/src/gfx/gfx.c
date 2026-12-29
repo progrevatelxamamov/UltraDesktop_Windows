@@ -315,18 +315,82 @@ void ud_fill_circle(ud_painter_t *p, int cx, int cy, int radius, ud_color c)
     }
 }
 
+/* Мягкая тень одним проходом по расстоянию до окна (SDF): альфа убывает
+ * smoothstep'ом от окна к границе блюра. Раньше тень собиралась из шести
+ * прямоугольных слоёв с шагом 3px - отсюда ступеньки, резкие края
+ * и почти чёрные углы от наложения слоёв. Углы окна при radius=0 всё
+ * равно получаются круглыми за счёт евклидова расстояния в угловых зонах. */
 void ud_draw_soft_shadow(ud_painter_t *p, ud_rect frame, int radius, int blur, uint32_t base_alpha)
 {
-    int i;
+    ud_rect band, clip;
+    int y;
     if (blur <= 0)
         blur = 8;
-    for (i = blur; i > 0; i -= 3) {
-        int a = (int)(base_alpha * (uint32_t)(blur + 4 - i) / (uint32_t)(blur + 4));
-        ud_rect r = ud_rect_inset(frame, -i);
-        ud_rect r2 = ud_rect_offset(r, 0, 3);
-        if (a <= 0)
-            continue;
-        ud_fill_rounded(p, r2, radius + i, UD_RGBA(0, 0, 0, (uint32_t)a));
+    if (radius < 0)
+        radius = 0;
+    if (radius > frame.w / 2)
+        radius = frame.w / 2;
+    if (radius > frame.h / 2)
+        radius = frame.h / 2;
+    frame.y += 3; /* источник света сверху, как раньше */
+    band = ud_rect_inset(frame, -(blur + 2));
+    clip = band;
+    if (clip.x < p->clip.x)
+        clip.x = p->clip.x;
+    if (clip.y < p->clip.y)
+        clip.y = p->clip.y;
+    if (clip.x + clip.w > p->clip.x + p->clip.w)
+        clip.w = p->clip.x + p->clip.w - clip.x;
+    if (clip.y + clip.h > p->clip.y + p->clip.h)
+        clip.h = p->clip.y + p->clip.h - clip.y;
+    if (clip.x < 0)
+        clip.x = 0;
+    if (clip.y < 0)
+        clip.y = 0;
+    if (clip.x + clip.w > p->surf->w)
+        clip.w = p->surf->w - clip.x;
+    if (clip.y + clip.h > p->surf->h)
+        clip.h = p->surf->h - clip.y;
+    if (clip.w <= 0 || clip.h <= 0)
+        return;
+    for (y = clip.y; y < clip.y + clip.h; y++) {
+        int dy = 0;
+        uint32_t *drow = p->surf->px + (size_t)y * (size_t)p->surf->stride;
+        int x;
+        if (y < frame.y)
+            dy = frame.y - y;
+        else if (y >= frame.y + frame.h)
+            dy = y - (frame.y + frame.h - 1);
+        for (x = clip.x; x < clip.x + clip.w; x++) {
+            int dx = 0;
+            int d, u, s, a;
+            if (x < frame.x)
+                dx = frame.x - x;
+            else if (x >= frame.x + frame.w)
+                dx = x - (frame.x + frame.w - 1);
+            if (dx && dy) {
+                int cx = (x < frame.x) ? frame.x + radius
+                                       : frame.x + frame.w - 1 - radius;
+                int cy = (y < frame.y) ? frame.y + radius
+                                       : frame.y + frame.h - 1 - radius;
+                int ex = x - cx, ey = y - cy;
+                d = (int)isqrt64((uint64_t)(ex * ex + ey * ey)) - radius;
+            } else {
+                d = dx + dy;
+            }
+            if (d >= blur)
+                continue;
+            if (d < 0)
+                d = 0;
+            u = (blur - d) * 256 / blur; /* 256 у окна, 0 на границе */
+            s = (u * u * (768 - 2 * u)) >> 16; /* smoothstep 0..256 */
+            a = (int)(base_alpha * (uint32_t)s / 256u);
+            if (a <= 0)
+                continue;
+            if (a > 255)
+                a = 255;
+            drow[x] = ud_over_alpha(drow[x], ((uint32_t)a << 24), (int)p->alpha);
+        }
     }
 }
 

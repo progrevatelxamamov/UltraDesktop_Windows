@@ -315,7 +315,7 @@ static int ahci_driver_start(device_t *dev) {
         kprintf(0, "[AHCI] Disk %d on Port %d: %s (%llu GB, %llu sectors)\n\r",
                 g_ndisks, p, d->model, size_gb, d->sectors);
 
-        disk_register(DISK_TYPE_SATA, NULL, d->model, d->sectors, 512, &g_ahci_disk_ops, d);
+        d->disk = disk_register(DISK_TYPE_SATA, NULL, d->model, d->sectors, 512, &g_ahci_disk_ops, d);
         ++g_ndisks;
     }
 
@@ -326,11 +326,28 @@ static int ahci_driver_start(device_t *dev) {
 /* Экспорт в драйверную систему drvm                                         */
 /* ========================================================================= */
 
+static void ahci_driver_remove(device_t *dev) {
+    uint64_t abar_phys = pci_bar_address(dev, 5);
+    for (int i = 0; i < g_ndisks; i++) {
+        ahci_disk_t *d = &g_disks[i];
+        if (!d->present)
+            continue;
+        if (abar_phys && virt_to_phys((void *)d->abar) != abar_phys)
+            continue;
+        d->present = false;
+        if (d->disk) {
+            kprintf(0, "[AHCI] removing disk on port %d\n\r", d->port_num);
+            disk_unregister(d->disk);
+            d->disk = NULL;
+        }
+    }
+}
+
 static const struct driver_ops g_ahci_ops = {
     .probe  = ahci_driver_probe,
     .start  = ahci_driver_start,
     .stop   = NULL,
-    .remove = NULL,
+    .remove = ahci_driver_remove,
 };
 
 driver_t g_ahci_driver = {

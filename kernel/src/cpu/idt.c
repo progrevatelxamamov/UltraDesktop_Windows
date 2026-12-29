@@ -9,6 +9,7 @@
 #include <uacpi/platform/arch_helpers.h>
 #include <scheduler/scheduler.h>
 #include <process/process.h>
+#include <services/bsod.h>
 #include <services/hal_apic.h>
 #include <services/irqservice.h>
 #include <syscall/syscall.h>
@@ -131,6 +132,9 @@ void exception_handler(struct interrupt_frame *f) {
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         klog_loginfo("  cr2=0x%016llx\n", (unsigned long long)cr2);
     }
+
+    /* Критическая ошибка ядра: синий экран смерти (никогда не возвращается). */
+    bsod_panic_frame(f, name);
 
     __asm__ volatile("cli");
     for (;;) __asm__ volatile("hlt");

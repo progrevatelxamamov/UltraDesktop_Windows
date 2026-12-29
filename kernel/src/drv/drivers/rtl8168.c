@@ -702,11 +702,27 @@ static void rtl8168_stop(device_t *dev) {
     dev->state = DEV_STATE_SUSPENDED;
 }
 
+static void rtl8168_remove(device_t *dev) {
+    rtl8168_dev_t *n = (rtl8168_dev_t *)dev->priv;
+    if (!n)
+        return;
+    w16(n, RTL_INTR_MASK, 0);
+    netif_set_down(&n->netif);
+    netif_remove(&n->netif);
+    rtl8168_dev_t **link = &s_dev_list_head;
+    while (*link && *link != n)
+        link = &(*link)->next;
+    if (*link)
+        *link = n->next;
+    n->next = NULL;
+    kprintf(0, "[rtl8168] Interface 'en%d' removed\n\r", n->dev_id);
+}
+
 static const struct driver_ops s_rtl8168_ops = {
     .probe  = rtl8168_probe,
     .start  = rtl8168_start,
     .stop   = rtl8168_stop,
-    .remove = NULL,
+    .remove = rtl8168_remove,
     .ioctl  = NULL
 };
 

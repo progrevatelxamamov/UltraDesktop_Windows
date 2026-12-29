@@ -605,11 +605,33 @@ static int nvme_driver_start(device_t *dev) {
     return (g_ndisk > before) ? 0 : -1;
 }
 
+static void nvme_driver_remove(device_t *dev) {
+    uint64_t phys = pci_bar_address(dev, 0);
+    for (int i = 0; i < g_nctrl; i++) {
+        nvme_ctrl_t *c = &g_ctrls[i];
+        if (!c->bar)
+            continue;
+        if (phys && virt_to_phys((void *)c->bar) != phys)
+            continue;
+        c->dead = true;
+        for (int spin = 0; spin < 1000000 && c->busy; spin++)
+            __builtin_ia32_pause();
+        for (int j = 0; j < g_ndisk; j++) {
+            nvme_disk_t *d = &g_disks[j];
+            if (d->ctrl == c && d->disk_svc_entry) {
+                kprintf(0, "[NVMe] removing namespace %u\n\r", d->nsid);
+                disk_unregister(d->disk_svc_entry);
+                d->disk_svc_entry = NULL;
+            }
+        }
+    }
+}
+
 static const struct driver_ops g_nvme_ops = {
     .probe  = nvme_driver_probe,
     .start  = nvme_driver_start,
     .stop   = NULL,
-    .remove = NULL,
+    .remove = nvme_driver_remove,
 };
 
 driver_t g_nvme_driver = {

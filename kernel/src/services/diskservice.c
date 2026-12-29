@@ -9,6 +9,15 @@ static disk_t *g_disk_list_head = NULL;
 static size_t  g_disk_count     = 0;
 static uint32_t g_next_disk_id  = 1;
 
+static disk_notify_fn g_notify_cb  = NULL;
+static void          *g_notify_ctx = NULL;
+
+void disk_set_notify_cb(disk_notify_fn cb, void *ctx)
+{
+    g_notify_cb  = cb;
+    g_notify_ctx = ctx;
+}
+
 /* Счетчики для автогенерации абстрактных имен */
 static uint32_t g_sata_idx   = 0;
 static uint32_t g_nvme_idx   = 0;
@@ -144,6 +153,9 @@ disk_t *disk_register(disk_type_t type,
                 d->name, d->model, cap_mb, d->sectors);
     }
 
+    if (g_notify_cb)
+        g_notify_cb(g_notify_ctx, d, true);
+
     return d;
 }
 
@@ -176,6 +188,10 @@ int disk_unregister(disk_t *disk) {
 
     kprintf(0, "[DISK] Unregistered /dev/%s\n\r", disk->name);
     g_disk_count--;
+    /* Уведомление до free: обработчик (VFS) ещё может читать имя диска.
+       Для корневого диска обработчик уходит в BSOD и не возвращает. */
+    if (g_notify_cb)
+        g_notify_cb(g_notify_ctx, disk, false);
     free(disk);
     return 0;
 }

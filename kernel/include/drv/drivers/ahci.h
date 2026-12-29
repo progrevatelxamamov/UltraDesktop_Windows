@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <drv/drvf.h>
 #include <drv/drvm.h>
+#include <services/diskservice.h>
 
 #define AHCI_MAX_DISKS 8
 
@@ -21,6 +22,7 @@ typedef struct {
     uint64_t sectors;
     char     model[41];
     bool     present;
+    disk_t  *disk;      /* запись в diskservice (для unregister при remove) */
 } ahci_disk_t;
 
 extern driver_t g_ahci_driver;

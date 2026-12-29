@@ -188,6 +188,37 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) bootimage/* ::/; fi
 	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/* ::/; fi
 
+# make write_image /dev/sdX   (или: make write_image DEV=/dev/sdX)
+# Записывает $(IMAGE_NAME).img на блочное устройство. Перед записью в
+# limine.conf внутри образа прописываются реальные GUID диска и корневого
+# раздела из GPT этого самого образа (sgdisk пересоздаёт их при каждой
+# сборке .img). Ядро резолвит корень по GUID из cmdline, поэтому порядок
+# перечисления дисков не важен: корень найдётся и на USB-флешке,
+# определённой позже NVMe.
+WRITE_IMAGE_DEV := $(DEV)
+ifeq ($(WRITE_IMAGE_DEV),)
+WRITE_IMAGE_DEV := $(filter /dev/%,$(MAKECMDGOALS))
+endif
+
+.PHONY: write_image
+write_image: $(IMAGE_NAME).img
+	@test -n "$(WRITE_IMAGE_DEV)" || { echo "usage: make write_image /dev/sdX"; exit 1; }
+	@test -b "$(WRITE_IMAGE_DEV)" || { echo "$(WRITE_IMAGE_DEV): not a block device"; exit 1; }
+	@DISK_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk --print-guid $(IMAGE_NAME).img) && \
+	PART_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img | sed -n 's/.*unique GUID:[[:space:]]*\([0-9A-Fa-f-]*\).*/\1/p' | head -1) && \
+	test -n "$$DISK_GUID" && test -n "$$PART_GUID" || { echo "write_image: cannot read GPT GUIDs from $(IMAGE_NAME).img"; exit 1; }; \
+	echo "write_image: disk GUID=$$DISK_GUID part GUID=$$PART_GUID"; \
+	TMP=$$(mktemp -d); trap "rm -rf $$TMP" EXIT; \
+	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/boot/limine/limine.conf $$TMP/limine.conf && \
+	sed -i "s/rootdisk=[0-9A-Fa-f-]\{36\}/rootdisk=$$DISK_GUID/; s/rootpart=[0-9A-Fa-f-]\{36\}/rootpart=$$PART_GUID/" $$TMP/limine.conf && \
+	grep -q "rootdisk=$$DISK_GUID" $$TMP/limine.conf && grep -q "rootpart=$$PART_GUID" $$TMP/limine.conf || { echo "write_image: failed to patch limine.conf"; exit 1; }; \
+	mcopy -o -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) $$TMP/limine.conf ::/boot/limine/limine.conf && \
+	echo "write_image: limine.conf inside $(IMAGE_NAME).img patched"
+	@echo "=== writing $(IMAGE_NAME).img -> $(WRITE_IMAGE_DEV) (ALL DATA on $(WRITE_IMAGE_DEV) WILL BE LOST) ==="
+	dd if=$(IMAGE_NAME).img of=$(WRITE_IMAGE_DEV) bs=4M status=progress conv=fsync
+	sync
+	@echo "write_image: done, UltraOS will resolve root by GUID on $(WRITE_IMAGE_DEV)"
+
 .PHONY: clean
 clean:
 	$(MAKE) -C kernel clean
