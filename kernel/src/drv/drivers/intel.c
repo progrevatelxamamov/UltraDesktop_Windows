@@ -231,13 +231,15 @@ static bool pw_on(uint32_t reg, int idx, const char *what) {
 }
 
 static void wells_on(int port) {
+    /* DRIVER-set регистры (upstream intel_display_power_well.c: запрос и STATE
+       живут в .driver). BIOS-set CTL1 на ADL/RPL well не поднимает. */
     if (g_ver >= 11) {
-        pw_on(0x45450u, port, "ddi-io"); /* ICL_PWR_WELL_CTL_DDI1: DDI_A=0.. */
-        pw_on(0x45440u, port, "aux-io"); /* ICL_PWR_WELL_CTL_AUX1: AUX_A=0.. */
+        pw_on(0x45454u, port, "ddi-io"); /* ICL_PWR_WELL_CTL_DDI2: DDI_A=0.. */
+        pw_on(0x45444u, port, "aux-io"); /* ICL_PWR_WELL_CTL_AUX2: AUX_A=0.. */
     } else {
-        pw_on(0x45400u, port == 0 ? 1 : port + 1, "ddi-io"); /* SKL CTL1: B=2, C=3 */
-        pw_on(0x45400u, 15, "pw2");                          /* SKL PW_2: AUX C..F */
-        pw_on(0x45400u, 14, "pw1");                          /* SKL PW_1: AUX A/B (без неё AUX B мёртв) */
+        pw_on(0x45404u, port == 0 ? 1 : port + 1, "ddi-io"); /* HSW_PWR_WELL_CTL2: B=2, C=3 */
+        pw_on(0x45404u, 15, "pw2");                          /* SKL PW_2: AUX C..F */
+        pw_on(0x45404u, 14, "pw1");                          /* SKL PW_1: AUX A/B (без неё AUX B мёртв) */
     }
 }
 
@@ -1952,6 +1954,8 @@ static uacpi_status intel_acpi_notify(uacpi_handle ctx, uacpi_namespace_node *no
                      strcmp(nbuf, "GFX1") == 0 || strcmp(nbuf, "IGPU") == 0 ||
                      strcmp(nbuf, "DISP") == 0;
     }
+    if (strcmp(nbuf, "PWRB") == 0 || strcmp(nbuf, "SLPB") == 0)
+        return UACPI_STATUS_OK; /* кнопка питания/сна: не hotplug */
     if (displayish) {
         kprintf(0, "[intel] ACPI notify %s val=%llu - монитор подключён?\r\n",
                 nbuf, (unsigned long long)value);
