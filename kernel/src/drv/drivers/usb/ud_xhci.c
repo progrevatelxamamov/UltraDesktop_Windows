@@ -192,11 +192,9 @@ static void ud_scan_controllers(void)
 				d->bus_num, d->slot, d->func);
 			continue;
 		}
-		if (d->bars[1] & 0xFFFFFFF0u) {
-			kprintf(0, "[xhci] %02x:%02x.%x: 64-битный BAR0 ядро не умеет\r\n",
-				d->bus_num, d->slot, d->func);
-			continue;
-		}
+		/* 64-битный BAR0 - норма: pci_bar_address уже собрал адрес из
+		 * двух слов. Старшее слово bars[1] отбрасывать нельзя, иначе
+		 * контроллеры с BAR выше 4 ГиБ (00:14.0 на TUF) не поднимались. */
 		kprintf(0, "[xhci] контроллер %02x:%02x.%x BAR0=0x%llx\r\n",
 			d->bus_num, d->slot, d->func, (unsigned long long)bar);
 		if (!ud_osl_map_mmio(bar, 0x100000)) {

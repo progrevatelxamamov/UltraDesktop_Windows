@@ -1148,6 +1148,7 @@ static const char *nv_light_up_cold(const struct nvidia_card *card,
     err = nv_open_channels(card, log);
     if (err)
         return err;
+    nv_log_line(log, "холодный коммит головки 0");
     return nv_commit_head0(card, head, sor, o->protocol, log);
 }
 
@@ -1678,7 +1679,9 @@ struct nvidia_second_screen nvidia_gsp_second_screen(const struct nvidia_card *c
            ведёт обычный путь головки 0 (apply_mode, flip, CardBlit). */
         struct nv_head_setup arm;
         uint32_t busy_sors = 0;
-        if (nv_read_arm_head(card, &arm, &busy_sors) != NULL) {
+        const char *arm_err = nv_read_arm_head(card, &arm, &busy_sors);
+        if (arm_err) {
+            nv_log_line(log, arm_err); /* головка 0 тёмная: холодный запуск */
             volatile uint8_t *cmem = (volatile uint8_t *)nvidia_vram_map(
                 card, NV_VRAM_FIRST, bytes, true);
             if (!cmem) {

@@ -844,6 +844,8 @@ static void cmd_gpu(const char *arg)
         if (ce)
             gpu_ce(card, tok2);
         if (cursor) {
+            if (!nvidia_disp_lit())
+                gpu_second(card); /* нет каналов: сначала GSP и второй/внешний экран */
             const char *cerr = nvidia_disp_cursor_enable(gpu_log_line);
             gpu_log_line(cerr ? cerr : "аппаратный курсор включён");
         }

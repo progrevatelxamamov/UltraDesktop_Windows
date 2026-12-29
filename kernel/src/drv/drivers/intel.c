@@ -28,6 +28,7 @@
 #include <string.h>
 #include <memory.h>
 #include <mm/vmm.h>
+#include <services/globaltimeservice.h>
 #include <drv/drvm.h>
 #include <drv/intel.h>
 #include <limine.h>
@@ -222,7 +223,10 @@ static bool pw_on(uint32_t reg, int idx, const char *what) {
     uint32_t req = 2u << (2 * idx);
     uint32_t state = 1u << (2 * idx);
     mmio_write(reg, mmio_read(reg) | req);
-    for (int i = 0; i < 200000; i++)
+    /* STATE поднимается за микросекунды..миллисекунды; 200k спин-чтений
+       на well'е, который подняться не может, жёг заметное время на каждом
+       мёртвом порту. 30k чтений - с многократным запасом. */
+    for (int i = 0; i < 30000; i++)
         if (mmio_read(reg) & state)
             return true;
     kprintf(0, "[intel] power well %s (reg %05x idx %d): STATE не поднялся, val=%08x\r\n",
@@ -273,7 +277,9 @@ static int aux_xfer(int port, const uint8_t *send, int send_len, uint8_t *recv, 
     uint32_t data = 0x64014u + (uint32_t)port * 0x100u;
     uint32_t st = mmio_read(ctl);
     int guard = 0;
-    while ((st & (1u << 31)) && guard++ < 100000)
+    /* Бюджет поллинга - в чтениях MMIO: движок AUX освобождается за
+       миллисекунды; сотни тысяч чтений на мёртвом движке жгли секунды. */
+    while ((st & (1u << 31)) && guard++ < 20000)
         st = mmio_read(ctl);
     if (st & (1u << 31)) {
         aux_fail_log(port, "движок занят чужим обменом", st);
@@ -294,7 +300,8 @@ static int aux_xfer(int port, const uint8_t *send, int send_len, uint8_t *recv, 
     mmio_write(ctl, v);
     guard = 0;
     st = mmio_read(ctl);
-    while ((st & (1u << 31)) && guard++ < 300000)
+    /* Аппаратный таймаут ответа AUX - единицы мс; 60k чтений хватит с запасом. */
+    while ((st & (1u << 31)) && guard++ < 60000)
         st = mmio_read(ctl);
     if (st & (1u << 31)) {
         aux_fail_log(port, "таймаут ожидания SEND_BUSY", st);
@@ -847,11 +854,12 @@ static void bb_sda(int hi) {
     mmio_write(bb_reg, v);
 }
 static int bb_sda_in(void) { return (int)((mmio_read(bb_reg) >> 12) & 1u); }
-static void bb_scl_release(void) { /* SCL hi + ожидание освобождения линии слейвом */
+static bool bb_scl_release(void) { /* SCL hi + ожидание освобождения линии слейвом */
     bb_scl(1);
     for (int i = 0; i < 1200; i++)
         if (mmio_read(bb_reg) & (1u << 4))
-            break;
+            return true;
+    return false; /* линия не отпущена: пин мёртв/закорочен - транзакцию рвём */
 }
 static void bb_start(void) {
     bb_dir(1, 1);
@@ -876,23 +884,26 @@ static bool bb_write_byte(uint8_t b) {
     for (int i = 7; i >= 0; i--) {
         bb_sda((b >> i) & 1);
         bb_delay();
-        bb_scl_release();
+        if (!bb_scl_release())
+            return false; /* SCL не отпустился: дальше биты не идут */
         bb_delay();
         bb_scl(0);
     }
     bb_dir(1, 0);
     bb_delay();
-    bb_scl_release();
+    if (!bb_scl_release())
+        return false;
     bb_delay();
     bool ack = (bb_sda_in() == 0);
     bb_scl(0);
     return ack;
 }
-static uint8_t bb_read_byte(bool nack) {
+static int bb_read_byte(bool nack) {
     uint8_t b = 0;
     bb_dir(1, 0);
     for (int i = 0; i < 8; i++) {
-        bb_scl_release();
+        if (!bb_scl_release())
+            return -1; /* SCL умер: не читаем оставшиеся байты впустую */
         bb_delay();
         b = (uint8_t)((b << 1) | (uint8_t)bb_sda_in());
         bb_scl(0);
@@ -901,7 +912,8 @@ static uint8_t bb_read_byte(bool nack) {
     bb_dir(1, 1);
     bb_sda(nack ? 1 : 0);
     bb_delay();
-    bb_scl_release();
+    if (!bb_scl_release())
+        return -1;
     bb_delay();
     bb_scl(0);
     bb_sda(1);
@@ -950,8 +962,14 @@ static bool hdmi_edid_read_raw(int gpio_pin, uint8_t *edid, int cap, int *nblock
             bb_stop();
             return *nblocks_out >= 1;
         }
-        for (int i = 0; i < 128; i++)
-            edid[base + i] = bb_read_byte(last_block && i == 127);
+        for (int i = 0; i < 128; i++) {
+            int v = bb_read_byte(last_block && i == 127);
+            if (v < 0) {
+                bb_stop();
+                return *nblocks_out >= 1;
+            }
+            edid[base + i] = (uint8_t)v;
+        }
         bb_stop();
         if (blk == 0) {
             uint8_t sum = 0;
@@ -1898,7 +1916,7 @@ static bool port_busy_by_gop(int port) {
 }
 
 /* Поднять второй выход: combo DP/HDMI на транскодере B, затем USB-C TC. */
-static bool cold_second_output(void) {
+static bool cold_second_output_search(void) {
     g_ddc_gen_now++; /* новый раунд: мёртвые DDC-пины пробуем снова */
     for (int port = 1; port <= 2; port++) {
         wells_on(port);
@@ -1932,6 +1950,17 @@ static bool cold_second_output(void) {
             kprintf(0, "[intel] порт %c: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n", 'A' + port);
     }
     return false;
+}
+
+/* Обёртка с замером: поиск по мёртвым портам должен укладываться в секунды,
+   а не в полминуты; время - в лог для контроля на железе. */
+static bool cold_second_output(void) {
+    uint32_t t0 = time_get_uptime_ms();
+    bool ok = cold_second_output_search();
+    kprintf(0, "[intel] холодный поиск второго выхода: %u мс (%s)\r\n",
+            (unsigned)(time_get_uptime_ms() - t0),
+            ok ? "поднят" : "не найден");
+    return ok;
 }
 
 
