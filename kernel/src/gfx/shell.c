@@ -69,6 +69,115 @@ static int g_hover_prog; /* >=1000 плитка (индекс-1000), >=0 стр�
 static ud_window_t *g_focus_at_open;
 static char g_last_launched[64];
 
+/* Список программ меню: встроенные (g_progs) + найденные сканированием
+ * /bin, /usr/bin (и osdata-вариантов) при старте оболочки. */
+#define SHELL_MAX_PROGS 64
+
+struct shell_prog_entry {
+    const char *name;
+    const char *title;
+    const char *icon;
+    ud_color tile;
+    const char *dir; /* каталог, где нашёлся бинарь (NULL - пробовать все) */
+};
+
+static struct shell_prog_entry g_prog_list[SHELL_MAX_PROGS];
+static int g_n_prog_list;
+static bool g_progs_scanned;
+static char g_disc_names[SHELL_MAX_PROGS][64];
+static char g_disc_dirs[SHELL_MAX_PROGS][24];
+
+static void shell_scan_progs(void);
+
+static void shell_prog_add(const char *name, const char *title,
+                           const char *icon, ud_color tile, const char *dir)
+{
+    int i;
+    if (g_n_prog_list >= SHELL_MAX_PROGS)
+        return;
+    for (i = 0; i < g_n_prog_list; i++)
+        if (!strcmp(g_prog_list[i].name, name))
+            return;
+    g_prog_list[g_n_prog_list].name = name;
+    g_prog_list[g_n_prog_list].title = title;
+    g_prog_list[g_n_prog_list].icon = icon;
+    g_prog_list[g_n_prog_list].tile = tile;
+    g_prog_list[g_n_prog_list].dir = dir;
+    g_n_prog_list++;
+}
+
+#ifndef UDWM_HOST_TEST
+struct shell_scan_ctx {
+    const char *dir;
+};
+
+static int shell_scan_dir_cb(void *ctx, const char *name,
+                             unsigned int name_len, vfs_ino_t ino,
+                             uint32_t type, uint64_t pos)
+{
+    struct shell_scan_ctx *sc = (struct shell_scan_ctx *)ctx;
+    static const ud_color cols[] = {
+        UD_RGB(0, 120, 215), UD_RGB(0, 138, 0), UD_RGB(230, 126, 0),
+        UD_RGB(162, 0, 255), UD_RGB(0, 130, 140), UD_RGB(0, 100, 180),
+        UD_RGB(0, 150, 80), UD_RGB(27, 27, 27),
+    };
+    char buf[64];
+    (void)ino;
+    (void)pos;
+    if (type == DT_DIR)
+        return 0;
+    if (name_len == 0 || name_len >= sizeof(buf))
+        return 0;
+    memcpy(buf, name, name_len);
+    buf[name_len] = 0;
+    if (!strcmp(buf, ".") || !strcmp(buf, ".."))
+        return 0;
+    if (g_n_prog_list >= SHELL_MAX_PROGS)
+        return 0;
+    strcpy(g_disc_names[g_n_prog_list], buf);
+    strcpy(g_disc_dirs[g_n_prog_list], sc->dir);
+    shell_prog_add(g_disc_names[g_n_prog_list], g_disc_names[g_n_prog_list],
+                   "", cols[g_n_prog_list % 8],
+                   g_disc_dirs[g_n_prog_list]);
+    return 0;
+}
+#endif
+
+static void shell_scan_progs(void)
+{
+    int i;
+    if (g_n_prog_list == 0) {
+        for (i = 0; i < g_n_prog_list; i++)
+            shell_prog_add(g_progs[i].name, g_progs[i].title, g_progs[i].icon,
+                           g_progs[i].tile, NULL);
+    }
+    if (g_progs_scanned)
+        return;
+#ifndef UDWM_HOST_TEST
+    {
+        static const char *dirs[] = {"/bin", "/usr/bin", "/osdata/bin",
+                                     "/osdata/usr/bin"};
+        int d;
+        bool opened_any = false;
+        for (d = 0; d < 4; d++) {
+            int fd = vfs_open(dirs[d], O_RDONLY | O_DIRECTORY, 0);
+            struct shell_scan_ctx sc;
+            if (fd < 0)
+                continue;
+            opened_any = true;
+            sc.dir = dirs[d];
+            vfs_iterate(fd, &sc, shell_scan_dir_cb);
+            vfs_close(fd);
+        }
+        /* ФС ещё не готова - попробуем ещё раз при следующем открытии Пуска. */
+        if (opened_any)
+            g_progs_scanned = true;
+    }
+#else
+    g_progs_scanned = true;
+#endif
+}
+
 /* --- утилиты --- */
 
 static void draw_icon(ud_painter_t *p, const char *name, int x, int y)
@@ -165,6 +274,118 @@ static bool point_in(int x, int y, int rx, int ry, int rw, int rh)
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
+/* --- кнопка Пуск в стиле Windows 7: стеклянная сфера с флагом --- */
+
+static int shell_isqrt(int v)
+{
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v)
+        r++;
+    return r;
+}
+
+static ud_color orb_lerp(ud_color a, ud_color b, int t255)
+{
+    int r = (int)(((a >> 16) & 0xFF) + (((b >> 16) & 0xFF) - ((a >> 16) & 0xFF)) * t255 / 255);
+    int g = (int)(((a >> 8) & 0xFF) + (((b >> 8) & 0xFF) - ((a >> 8) & 0xFF)) * t255 / 255);
+    int bl = (int)(((a >> 0) & 0xFF) + (((b >> 0) & 0xFF) - ((a >> 0) & 0xFF)) * t255 / 255);
+    return UD_RGB(r, g, bl);
+}
+
+/* Заливка четырёхточечного полигона по скан-линиям (панели флага). */
+static void orb_fill_quad(ud_painter_t *p, int x0, int y0, int x1, int y1,
+                          int x2, int y2, int x3, int y3, ud_color c)
+{
+    int ex[4] = {x0, x1, x2, x3};
+    int ey[4] = {y0, y1, y2, y3};
+    int ymin = y0, ymax = y0, y, e;
+    for (e = 1; e < 4; e++) {
+        if (ey[e] < ymin) ymin = ey[e];
+        if (ey[e] > ymax) ymax = ey[e];
+    }
+    for (y = ymin; y <= ymax; y++) {
+        int xs[2];
+        int n = 0;
+        for (e = 0; e < 4; e++) {
+            int xa = ex[e], ya = ey[e], xb = ex[(e + 1) & 3], yb = ey[(e + 1) & 3];
+            int lo, hi;
+            if (ya == yb)
+                continue;
+            lo = ya < yb ? ya : yb;
+            hi = ya < yb ? yb : ya;
+            if (y < lo || y >= hi)
+                continue;
+            xs[n++] = xa + (xb - xa) * (y - ya) / (yb - ya);
+            if (n == 2)
+                break;
+        }
+        if (n == 2) {
+            int xa = xs[0] < xs[1] ? xs[0] : xs[1];
+            int xb = xs[0] < xs[1] ? xs[1] : xs[0];
+            ud_fill_rect(p, ud_rect_make(xa, y, xb - xa + 1, 1), c);
+        }
+    }
+}
+
+static void draw_start_orb(ud_painter_t *p, int cx, int cy, int r,
+                           bool hover, bool open)
+{
+    int y, x;
+    ud_color top = (hover || open) ? UD_RGB(120, 190, 255) : UD_RGB(70, 150, 235);
+    ud_color bot = UD_RGB(10, 70, 140);
+    if (r < 8)
+        r = 8;
+    if (hover && !open)
+        ud_fill_circle(p, cx, cy, r + 3, UD_RGBA(90, 180, 255, 80));
+    /* сфера: вертикальный градиент */
+    for (y = -r; y <= r; y++) {
+        int dx = shell_isqrt(r * r - y * y);
+        int t = (y + r) * 255 / (2 * r);
+        ud_fill_rect(p, ud_rect_make(cx - dx, cy + y, 2 * dx + 1, 1),
+                     orb_lerp(top, bot, t));
+    }
+    /* флаг: четыре панели с волной и перспективой */
+    {
+        int fw = r * 8 / 9, fh = r * 7 / 9;
+        int x0 = cx - fw / 2, x1 = x0 + fw;
+        int y0 = cy - fh / 2, y1 = y0 + fh;
+        int mx = x0 + fw / 2, my = y0 + fh / 2;
+        orb_fill_quad(p, x0 + 1, y0 + 2, mx - 1, y0, mx - 1, my, x0 + 1, my + 1,
+                      UD_RGB(245, 80, 60));
+        orb_fill_quad(p, mx + 1, y0, x1, y0 + 1, x1, my - 1, mx + 1, my,
+                      UD_RGB(90, 200, 90));
+        orb_fill_quad(p, x0 + 1, my + 2, mx - 1, my + 1, mx - 1, y1, x0, y1 - 2,
+                      UD_RGB(60, 140, 245));
+        orb_fill_quad(p, mx + 1, my + 1, x1, my, x1, y1 - 1, mx + 1, y1,
+                      UD_RGB(250, 200, 60));
+    }
+    /* стеклянный блик сверху и тёмная кайма */
+    {
+        int rx = r * 62 / 100, ry = r * 42 / 100;
+        int ey0 = cy - r * 42 / 100;
+        for (y = ey0 - ry; y <= ey0 + ry; y++) {
+            for (x = cx - rx; x <= cx + rx; x++) {
+                int ddx = x - cx, ddy = y - ey0;
+                int e2 = ddx * ddx * ry * ry + ddy * ddy * rx * rx;
+                int lim = rx * rx * ry * ry;
+                if (e2 < lim) {
+                    int a = 90 - (90 * e2) / (lim ? lim : 1);
+                    if (a > 0)
+                        ud_blend_pixel(p, x, y, UD_RGBA(255, 255, 255, (uint32_t)a));
+                }
+            }
+        }
+        for (y = cy - r; y <= cy + r; y++) {
+            for (x = cx - r; x <= cx + r; x++) {
+                int ddx = x - cx, ddy = y - cy;
+                int d2 = ddx * ddx + ddy * ddy;
+                if (d2 > (r - 1) * (r - 1) && d2 <= r * r)
+                    ud_blend_pixel(p, x, y, UD_RGBA(0, 20, 50, 110));
+            }
+        }
+    }
+}
+
 static void taskbar_paint(ud_window_t *win, ud_painter_t *p)
 {
     int W = win->surf.w;
@@ -177,17 +398,10 @@ static void taskbar_paint(ud_window_t *win, ud_painter_t *p)
     /* кнопка Пуск */
     {
         ud_rect r = ud_rect_make(0, 0, SHELL_START_W, H);
-        if (g_menu)
-            ud_fill_rect(p, r, COL_ACCENT);
-        else if (g_hover_task == -2)
+        if (g_hover_task == -2 && !g_menu)
             ud_fill_rect(p, r, COL_BTN_HOVER);
-        /* логотип: четыре панели */
-        ud_color logo = UD_RGB(255, 255, 255);
-        int lx = 14, ly = 9;
-        ud_fill_rect(p, ud_rect_make(lx, ly, 9, 9), logo);
-        ud_fill_rect(p, ud_rect_make(lx + 11, ly, 9, 9), logo);
-        ud_fill_rect(p, ud_rect_make(lx, ly + 11, 9, 9), logo);
-        ud_fill_rect(p, ud_rect_make(lx + 11, ly + 11, 9, 9), logo);
+        draw_start_orb(p, SHELL_START_W / 2, H / 2, H / 2 - 2,
+                       g_hover_task == -2, g_menu != NULL);
     }
     /* кнопки задач */
     memset(&c, 0, sizeof(c));
@@ -272,25 +486,25 @@ static void menu_paint(ud_window_t *win, ud_painter_t *p)
                        14 + (34 - f->height) / 2 + f->baseline,
                        "Поиск", COL_TEXT_DIM);
     /* список программ слева */
-    for (i = 0; i < SHELL_NPROGS; i++) {
+    for (i = 0; i < g_n_prog_list; i++) {
         int y = SHELL_LIST_Y0 + i * SHELL_ROW_H;
         if (y + SHELL_ROW_H > H - 56)
             break;
         if (g_hover_prog == i)
             ud_fill_rect(p, ud_rect_make(0, y, SHELL_LIST_W, SHELL_ROW_H),
                          COL_MENU_HOVER);
-        draw_icon(p, g_progs[i].icon, 12, y + 6);
+        draw_icon(p, g_prog_list[i].icon, 12, y + 6);
         if (f)
             draw_text_left(p, 54,
                            y + SHELL_ROW_H / 2 + f->baseline / 2 - 1,
-                           g_progs[i].title, UD_RGB(255, 255, 255));
+                           g_prog_list[i].title, UD_RGB(255, 255, 255));
     }
     /* плитки справа */
-    for (i = 0; i < SHELL_NPROGS && i < 6; i++) {
+    for (i = 0; i < g_n_prog_list && i < 6; i++) {
         int x, y, sz = tile_pos(i, &x, &y);
         if (y + sz > H - 8)
             break;
-        ud_fill_rect(p, ud_rect_make(x, y, sz, sz), g_progs[i].tile);
+        ud_fill_rect(p, ud_rect_make(x, y, sz, sz), g_prog_list[i].tile);
         if (g_hover_prog == 1000 + i) {
             ud_fill_rect(p, ud_rect_make(x, y, sz, 2), UD_RGB(255, 255, 255));
             ud_fill_rect(p, ud_rect_make(x, y + sz - 2, sz, 2),
@@ -299,15 +513,18 @@ static void menu_paint(ud_window_t *win, ud_painter_t *p)
             ud_fill_rect(p, ud_rect_make(x + sz - 2, y, 2, sz),
                          UD_RGB(255, 255, 255));
         }
-        draw_icon(p, g_progs[i].icon, x + 12, y + 12);
+        draw_icon(p, g_prog_list[i].icon, x + 12, y + 12);
         if (f)
-            draw_text_left(p, x + 12, y + sz - 12, g_progs[i].title,
+            draw_text_left(p, x + 12, y + sz - 12, g_prog_list[i].title,
                            UD_RGB(255, 255, 255));
     }
     /* низ списка: пользователь и питание */
     {
         int cy = H - 28;
         draw_icon(p, "gear", SHELL_LIST_W - 96, cy - 16);
+        if (udgfx_mirror())
+            ud_fill_rect(p, ud_rect_make(SHELL_LIST_W - 72, cy - 24, 8, 8),
+                         COL_ACCENT);
         ud_fill_circle(p, 36, cy - 6, 7, UD_RGB(200, 200, 200));
         ud_fill_circle(p, 36, cy + 10, 10, UD_RGB(200, 200, 200));
         if (f)
@@ -346,7 +563,7 @@ static void menu_paint(ud_window_t *win, ud_painter_t *p)
     }
 }
 
-static void shell_launch(const char *prog)
+static void shell_launch(const char *prog, const char *hint_dir)
 {
     size_t n = strlen(prog);
     if (n >= sizeof(g_last_launched))
@@ -356,32 +573,45 @@ static void shell_launch(const char *prog)
 #ifndef UDWM_HOST_TEST
     struct process *pr = process_create(NULL);
     char pathbuf[160];
+    char chosen[160];
+    const char *dirs[5];
+    int nd = 0, di, r;
     char *argv[2];
     char *envp[2];
-    int r;
     if (!pr)
         return;
     process_setup_stdio(pr);
     pr->cwd[0] = '/';
     pr->cwd[1] = 0;
-    strcpy(pathbuf, "/bin/");
-    strcat(pathbuf, prog);
-    /* пробуем /bin, иначе /osdata/bin (ESP может лежать в корне ФС или
-       примонтированным под /osdata) */
-    {
-        int fd = vfs_open(pathbuf, 0 /* O_RDONLY */, 0);
-        if (fd >= 0)
+    if (hint_dir && hint_dir[0])
+        dirs[nd++] = hint_dir;
+    dirs[nd++] = "/bin";
+    dirs[nd++] = "/usr/bin";
+    dirs[nd++] = "/osdata/bin";
+    dirs[nd++] = "/osdata/usr/bin";
+    chosen[0] = 0;
+    for (di = 0; di < nd; di++) {
+        int fd;
+        strcpy(pathbuf, dirs[di]);
+        strcat(pathbuf, "/");
+        strcat(pathbuf, prog);
+        fd = vfs_open(pathbuf, 0 /* O_RDONLY */, 0);
+        if (fd >= 0) {
             vfs_close(fd);
-        else {
-            strcpy(pathbuf, "/osdata/bin/");
-            strcat(pathbuf, prog);
+            strcpy(chosen, pathbuf);
+            break;
         }
+    }
+    if (!chosen[0]) {
+        strcpy(chosen, dirs[0]);
+        strcat(chosen, "/");
+        strcat(chosen, prog);
     }
     argv[0] = (char *)prog;
     argv[1] = NULL;
-    envp[0] = "PATH=/bin:/osdata/bin";
+    envp[0] = "PATH=/bin:/usr/bin:/osdata/bin:/osdata/usr/bin";
     envp[1] = NULL;
-    r = elf_exec(pr, pathbuf, argv, envp);
+    r = elf_exec(pr, chosen, argv, envp);
     if (r != 0)
         process_exit(pr, 127);
 #endif
@@ -390,19 +620,26 @@ static void shell_launch(const char *prog)
 static void menu_click_at(int x, int y)
 {
     int i;
-    for (i = 0; i < SHELL_NPROGS; i++) {
+    /* шестерёнка внизу списка: дублирование экранов вкл/выкл */
+    if (g_menu && point_in(x, y, SHELL_LIST_W - 108, g_menu->surf.h - 64, 56, 48)) {
+        udgfx_set_mirror(!udgfx_mirror());
+        udwm_damage_all();
+        udwm_invalidate(g_menu);
+        return;
+    }
+    for (i = 0; i < g_n_prog_list; i++) {
         int ry = SHELL_LIST_Y0 + i * SHELL_ROW_H;
         if (point_in(x, y, 0, ry, SHELL_LIST_W, SHELL_ROW_H)) {
             shell_close_menu();
-            shell_launch(g_progs[i].name);
+            shell_launch(g_prog_list[i].name, g_prog_list[i].dir);
             return;
         }
     }
-    for (i = 0; i < SHELL_NPROGS && i < 6; i++) {
+    for (i = 0; i < g_n_prog_list && i < 6; i++) {
         int tx, ty, sz = tile_pos(i, &tx, &ty);
         if (point_in(x, y, tx, ty, sz, sz)) {
             shell_close_menu();
-            shell_launch(g_progs[i].name);
+            shell_launch(g_prog_list[i].name, g_prog_list[i].dir);
             return;
         }
     }
@@ -411,12 +648,12 @@ static void menu_click_at(int x, int y)
 static int menu_hover_at(int x, int y)
 {
     int i;
-    for (i = 0; i < SHELL_NPROGS; i++) {
+    for (i = 0; i < g_n_prog_list; i++) {
         int ry = SHELL_LIST_Y0 + i * SHELL_ROW_H;
         if (point_in(x, y, 0, ry, SHELL_LIST_W, SHELL_ROW_H))
             return i;
     }
-    for (i = 0; i < SHELL_NPROGS && i < 6; i++) {
+    for (i = 0; i < g_n_prog_list && i < 6; i++) {
         int tx, ty, sz = tile_pos(i, &tx, &ty);
         if (point_in(x, y, tx, ty, sz, sz))
             return 1000 + i;
@@ -455,6 +692,7 @@ static void shell_open_menu(void)
     ud_window_t *m;
     if (g_menu || W <= 0 || H <= 0)
         return;
+    shell_scan_progs();
     m = udwm_create("", mw, mh,
                     UDWF_POPUP | UDWF_NOFOCUS | UDWF_TOPMOST);
     if (!m)
@@ -464,7 +702,10 @@ static void shell_open_menu(void)
     m->on_timer = menu_timer;
     m->timer_ms = 120;
     m->user = SHELL_TAG_MENU;
-    udwm_set_frame(m, ud_rect_make(0, H - SHELL_TASKBAR_H - mh, mw, mh));
+    {
+        int ty = g_taskbar ? g_taskbar->frame.y : (H - SHELL_TASKBAR_H);
+        udwm_set_frame(m, ud_rect_make(0, ty - mh, mw, mh));
+    }
     udwm_add(m, false);
     g_menu = m;
     g_hover_prog = -1;
@@ -540,6 +781,14 @@ static void taskbar_mouse(ud_window_t *win, const ud_mouse_event_t *e)
 
 /* --- публичное API --- */
 
+static void shell_meta_toggle(void)
+{
+    if (g_menu)
+        shell_close_menu();
+    else
+        shell_open_menu();
+}
+
 void udshell_attach(void)
 {
     int W = udwm_screen_w();
@@ -551,6 +800,8 @@ void udshell_attach(void)
     g_menu = NULL;
     g_hover_task = -1;
     g_hover_prog = -1;
+    shell_scan_progs();
+    udwm_set_meta_hook(shell_meta_toggle); /* клавиша Win открывает Пуск */
     tb = udwm_create("", W, SHELL_TASKBAR_H,
                      UDWF_TOPMOST | UDWF_NOFOCUS);
     if (!tb)
@@ -560,8 +811,15 @@ void udshell_attach(void)
     tb->on_timer = taskbar_timer;
     tb->timer_ms = 250;
     tb->user = SHELL_TAG_TASKBAR;
-    udwm_set_frame(tb, ud_rect_make(0, H - SHELL_TASKBAR_H, W,
-                                    SHELL_TASKBAR_H));
+    {
+        /* панель тянется через весь виртуальный стол, но стоит на низу
+         * основного монитора (не самого высокого из подключённых) */
+        int prim_h = udwm_monitor_at(0, 0).h;
+        if (prim_h <= 0 || prim_h > H)
+            prim_h = H;
+        udwm_set_frame(tb, ud_rect_make(0, prim_h - SHELL_TASKBAR_H, W,
+                                        SHELL_TASKBAR_H));
+    }
     udwm_add(tb, false);
     g_taskbar = tb;
 }
