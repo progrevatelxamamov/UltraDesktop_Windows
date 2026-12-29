@@ -21,6 +21,10 @@
 #define NV_ROM_HEADER        0x200
 #define NV_PCI_COMMAND       0x04
 #define NV_COMMAND_MEMORY    (1u << 1)
+#define NV_COMMAND_BUSMASTER (1u << 2)
+#define NV_PCI_CAP_PTR       0x34
+#define NV_PCI_CAP_PM        0x01
+#define NV_PCI_PMCSR         0x04
 #define NV_MMIO_FLAGS                                                                \
     (PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE | PTE_WRITE_THROUGH)
 
@@ -390,6 +394,40 @@ static void nvidia_read_rom_header(struct nvidia_card *c)
     c->rom = nvidia_parse_rom(head, NV_ROM_HEADER);
 }
 
+/* Гибридные ноуты: прошивка может оставить MEM-decode выключенным, а саму
+   карту - в D3. Конфиг при этом читается, а BAR0 отдаёт нули ("неизвестный
+   чип 0x000, память выкл" в kterm). Включаем MEM+BM и переводим карту в D0
+   по PM-capability до любых чтений MMIO. В D3cold конфиг не читается
+   (0xFF) - тогда просто ничего не делаем, проба честно пройдёт мимо. */
+static void nvidia_power_up(device_t *dev)
+{
+    uint32_t cmd = pci_cfg_read32(dev->bus_num, dev->slot, dev->func,
+                                  NV_PCI_COMMAND);
+    if (cmd != 0xFFFFFFFFu) {
+        uint32_t on = (cmd & 0xFFFF0000u) |
+                      ((cmd & 0xFFFFu) | NV_COMMAND_MEMORY |
+                       NV_COMMAND_BUSMASTER);
+        if (on != cmd)
+            pci_cfg_write32(dev->bus_num, dev->slot, dev->func, NV_PCI_COMMAND,
+                            on);
+    }
+
+    uint8_t cap = pci_cfg_read8(dev->bus_num, dev->slot, dev->func,
+                                NV_PCI_CAP_PTR);
+    for (int i = 0; i < 48 && cap >= 0x40; ++i) {
+        if (pci_cfg_read8(dev->bus_num, dev->slot, dev->func, cap) ==
+            NV_PCI_CAP_PM) {
+            uint32_t pmcsr = pci_cfg_read32(dev->bus_num, dev->slot, dev->func,
+                                            cap + NV_PCI_PMCSR);
+            if ((pmcsr & 3u) != 0)
+                pci_cfg_write32(dev->bus_num, dev->slot, dev->func,
+                                cap + NV_PCI_PMCSR, pmcsr & ~3u); /* D0 */
+            return;
+        }
+        cap = pci_cfg_read8(dev->bus_num, dev->slot, dev->func, cap + 1);
+    }
+}
+
 static int nvidia_probe(device_t *dev)
 {
     if (!dev)
@@ -400,6 +438,7 @@ static int nvidia_probe(device_t *dev)
         return -1;
     if (dev->subclass != NV_SUBCLASS_VGA && dev->subclass != NV_SUBCLASS_3D)
         return -1;
+    nvidia_power_up(dev);
     struct nvidia_card *card =
         (struct nvidia_card *)calloc(1, sizeof(*card));
     if (!card)
