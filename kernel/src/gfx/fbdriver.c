@@ -8,6 +8,9 @@
  * (первый слева, второй справа, верхняя кромка общая), present режет
  * damage-прямоугольник по каждому выходу. Выходы пробуются в порядке:
  * NVIDIA, Intel iGPU (GOP-кадры), иначе один Limine-кадр (маски каналов).
+ * Холодный запуск NVIDIA (головка 0 тёмная, GOP на Intel) панель не
+ * вытесняет: панель Intel/GOP остаётся первым выходом, внешний экран
+ * добавляется вторым.
  */
 #include <gfx/wm.h>
 #include <gfx/ssfn.h>
@@ -244,34 +247,74 @@ bool udgfx_mirror(void)
     return g_mirror;
 }
 
-/* Выходы: NVIDIA-экраны, если зажжены, иначе кадр Limine. */
+/* Добавка выхода в общий список: xoff - суммарная ширина предыдущих. */
+static bool add_output(volatile uint8_t *mem, int w, int h, int pitch, bool ea,
+                       bool swaprb, bool bgra)
+{
+    ud_output_t *o;
+    int xoff = 0, i;
+    if (!mem || !w || !h || g_out_count >= UD_MAX_OUTPUTS)
+        return false;
+    for (i = 0; i < g_out_count; i++)
+        xoff += g_out[i].w;
+    o = &g_out[g_out_count++];
+    o->mem = mem;
+    o->w = w;
+    o->h = h;
+    o->pitch = pitch;
+    o->xoff = xoff;
+    o->ea = ea;
+    o->swaprb = swaprb;
+    o->bgra = bgra;
+    return true;
+}
+
+/* Кадр прошивки (GOP): панель, которую несёт не наш видеодрайверный путь. */
+static bool add_bootfb_output(void)
+{
+    g_fb = boot_framebuffer();
+    if (!g_fb || !g_fb->address || g_fb->bpp != 32)
+        return false;
+    g_fast_bgra = g_fb->red_mask_size == 8 && g_fb->red_mask_shift == 16 &&
+                  g_fb->green_mask_size == 8 && g_fb->green_mask_shift == 8 &&
+                  g_fb->blue_mask_size == 8 && g_fb->blue_mask_shift == 0;
+    return add_output((volatile uint8_t *)g_fb->address, (int)g_fb->width,
+                      (int)g_fb->height, (int)g_fb->pitch, false, false, false);
+}
+
+/* Холодный внешний экран NVIDIA (головка 0, кадр NV_VRAM_FIRST) вдобавок
+ * к уже стоящим выходам (панель Intel/GOP остаётся первой). */
+static bool append_nvidia_cold(void)
+{
+    uint32_t w = 0, h = 0;
+    volatile uint8_t *f = nvidia_first_fb(&w, &h);
+    if (!f || !w || !h || !add_output(f, (int)w, (int)h, (int)w * 4, true,
+                                      false, false))
+        return false;
+    kprintf(0, "[gfx] + внешний экран NVIDIA %ux%u (холодная головка 0)\r\n", w, h);
+    return true;
+}
+
+/* Выходы: NVIDIA-экраны, если зажжены, иначе кадр Limine. Холодный запуск
+ * NVIDIA (головка 0 была тёмной: GOP на Intel) панель не вытесняет, а
+ * добавляется к ней вторым выходом. */
 static int probe_outputs(void)
 {
     uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
     volatile uint8_t *first = NULL, *second = NULL;
+    bool nv_lit = nvidia_disp_lit();
+    bool nv_cold = nv_lit && nvidia_disp_cold();
     memset(g_out, 0, sizeof(g_out));
     g_out_count = 0;
-    if (nvidia_disp_lit()) {
+    if (nv_lit && !nv_cold) {
         first = nvidia_first_fb(&w1, &h1);
         second = nvidia_second_fb(&w2, &h2);
     }
     if (first && w1 && h1) {
-        g_out[0].mem = first;
-        g_out[0].w = (int)w1;
-        g_out[0].h = (int)h1;
-        g_out[0].pitch = (int)w1 * 4;
-        g_out[0].xoff = 0;
-        g_out[0].ea = true;
-        g_out_count = 1;
-        if (second && w2 && h2) {
-            g_out[1].mem = second;
-            g_out[1].w = (int)w2;
-            g_out[1].h = (int)h2;
-            g_out[1].pitch = (int)w2 * 4;
-            g_out[1].xoff = (int)w1;
-            g_out[1].ea = true;
-            g_out_count = 2;
-        }
+        add_output(first, (int)w1, (int)h1, (int)w1 * 4, true, false, false);
+        if (second && w2 && h2)
+            add_output(second, (int)w2, (int)h2, (int)w2 * 4, true, false,
+                       false);
         return 0;
     }
     /* Intel iGPU: те же выходы, что у NVIDIA (lit + два кадра) */
@@ -280,46 +323,34 @@ static int probe_outputs(void)
         volatile uint8_t *ifirst = intel_first_fb(&iw1, &ih1, &ip1);
         volatile uint8_t *isecond = intel_second_fb(&iw2, &ih2, &ip2);
         if (ifirst && iw1 && ih1) {
-            g_out[0].mem = ifirst;
-            g_out[0].w = (int)iw1;
-            g_out[0].h = (int)ih1;
-            g_out[0].pitch = (int)ip1;
-            g_out[0].xoff = 0;
-            g_out[0].ea = false;
-            g_out[0].swaprb = intel_fb_swaprb(0);
-            g_out[0].bgra = !g_out[0].swaprb; /* XRGB - напрямую, BGRx - обмен R/B */
-            g_out_count = 1;
-            if (isecond && iw2 && ih2) {
-                g_out[1].mem = isecond;
-                g_out[1].w = (int)iw2;
-                g_out[1].h = (int)ih2;
-                g_out[1].pitch = (int)ip2;
-                g_out[1].xoff = (int)iw1;
-                g_out[1].ea = false;
-                g_out[1].swaprb = intel_fb_swaprb(1);
-                g_out[1].bgra = !g_out[1].swaprb;
-                g_out_count = 2;
-            }
+            int intel_count;
+            add_output(ifirst, (int)iw1, (int)ih1, (int)ip1, false,
+                       intel_fb_swaprb(0), !intel_fb_swaprb(0));
+            if (isecond && iw2 && ih2)
+                add_output(isecond, (int)iw2, (int)ih2, (int)ip2, false,
+                           intel_fb_swaprb(1), !intel_fb_swaprb(1));
+            intel_count = g_out_count;
+            if (nv_cold)
+                append_nvidia_cold();
             kprintf(0, "[gfx] выходы Intel iGPU: %d (%ux%u %s%s)\r\n",
-                    g_out_count, iw1, ih1, intel_fb_swaprb(0) ? "BGRx" : "XRGB",
-                    g_out_count > 1 ? (intel_fb_swaprb(1) ? " + BGRx" : " + XRGB") : "");
+                    intel_count, iw1, ih1, intel_fb_swaprb(0) ? "BGRx" : "XRGB",
+                    intel_count > 1 ? (intel_fb_swaprb(1) ? " + BGRx" : " + XRGB") : "");
             return 0;
         }
     }
-    g_fb = boot_framebuffer();
-    if (!g_fb || !g_fb->address || g_fb->bpp != 32)
-        return -1;
-    g_fast_bgra = g_fb->red_mask_size == 8 && g_fb->red_mask_shift == 16 &&
-                  g_fb->green_mask_size == 8 && g_fb->green_mask_shift == 8 &&
-                  g_fb->blue_mask_size == 8 && g_fb->blue_mask_shift == 0;
-    g_out[0].mem = (volatile uint8_t *)g_fb->address;
-    g_out[0].w = (int)g_fb->width;
-    g_out[0].h = (int)g_fb->height;
-    g_out[0].pitch = (int)g_fb->pitch;
-    g_out[0].xoff = 0;
-    g_out[0].ea = false;
-    g_out_count = 1;
-    return 0;
+    if (nv_cold) {
+        /* Панель несёт GOP (кадр прошивки), внешний экран - холодная
+           головка NVIDIA: панель первой, внешний вторым. */
+        uint32_t cw = 0, ch = 0;
+        if (nvidia_first_fb(&cw, &ch) && cw && ch) {
+            add_bootfb_output(); /* может не быть - тогда только внешний */
+            append_nvidia_cold();
+            return 0;
+        }
+    }
+    if (add_bootfb_output())
+        return 0;
+    return -1;
 }
 
 static int init_wm_for_outputs(int count)

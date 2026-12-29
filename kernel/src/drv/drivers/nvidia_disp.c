@@ -156,6 +156,7 @@ struct nv_plane {
 
 static struct {
     bool memory_ready, root_ready, lit, tried;
+    bool cold; /* lit через холодный запуск: головка 0 не светилась */
     struct nv_channel core, first, second;
     struct nvidia_card card;
     volatile uint8_t *sync;
@@ -951,6 +952,55 @@ static const char *nv_commit(const struct nvidia_card *card,
     return nv_commit_windows(card, &first, &second, notify, log);
 }
 
+// Холодный коммит одной головки 0: SOR + головка, затем LUT + окно 0. Тот же
+// двухфазный порядок, что у nv_commit/apply_mode, но без второй головки.
+static const char *nv_commit_head0(const struct nvidia_card *card,
+                                   struct nv_head_setup first, uint32_t sor,
+                                   uint32_t protocol, nvidia_log_fn log)
+{
+    first.olut = NV_VRAM_OLUT;
+    nv_push_core_init(&nv_d.core.push);
+    nv_kick(card, &nv_d.core);
+    if (!nv_wait_get(card, &nv_d.core))
+        return "core не принял начальные команды";
+    nv_log_line(log, "core принял начальные команды");
+    volatile uint8_t *sync = nv_vram_map(card, NV_VRAM_SYNC, NV_CTXDMA_SYNC_SIZE);
+    if (!sync)
+        return "память уведомлений не отобразилась";
+    nv_d.sync = sync;
+    volatile uint32_t *notify = (volatile uint32_t *)(void *)sync;
+
+    nv_push_sor_control(&nv_d.core.push, sor,
+                        nv_sor_control_for(NV_HEAD_ACTIVE, protocol));
+    nv_push_head(&nv_d.core.push, &first);
+    nv_push_window_owners(&nv_d.core.push);
+    nv_push_core_update(&nv_d.core.push, 0, 0, 0);
+    if (nv_d.core.push.overflow)
+        return "буфер команд переполнен";
+    nv_log_line(log, "холодное обновление: головка 0 и владелец окна");
+    nv_reset_notify(notify);
+    nv_kick(card, &nv_d.core);
+    if (!nv_wait_update(notify, "уведомление холодной головки", log))
+        return "core не закончил обновление головки";
+
+    struct nv_window_setup fw = nv_window_for(first.view_in & 0xFFFF,
+                                              first.view_in >> 16,
+                                              (first.view_in & 0xFFFF) * 4,
+                                              NV_VRAM_FIRST);
+    nv_push_head_lut(&nv_d.core.push, &first);
+    nv_push_window(&nv_d.first.push, &fw);
+    nv_push_core_update(&nv_d.core.push, 1u << NV_WINDOW_FIRST, 0, 0);
+    if (nv_d.core.push.overflow || nv_d.first.push.overflow)
+        return "буфер команд переполнен";
+    nv_log_line(log, "холодное обновление: LUT и окно 0");
+    nv_reset_notify(notify);
+    nv_kick(card, &nv_d.first);
+    nv_kick(card, &nv_d.core);
+    return nv_wait_update(notify, "уведомление холодного окна", log)
+               ? NULL
+               : "core не закончил обновление окна";
+}
+
 static void nv_fill_black(volatile uint8_t *fb_mem, uint32_t width,
                           uint32_t height)
 {
@@ -1051,6 +1101,81 @@ static const char *nv_light_up(const struct nvidia_card *card,
         return err;
     return nv_commit(card, active, second, sor_first, sor_second, o->protocol,
                      log);
+}
+
+// Холодный запуск: ни одна головка не светится (GOP живёт на другой карте,
+// например Intel iGPU ноутбука с внешним HDMI на NVIDIA). Тёмный выход
+// зажигаем на головку 0 кадром NV_VRAM_FIRST; дальше этот выход ведёт
+// обычный путь головки 0 (apply_mode/flip через первый канал).
+static const char *nv_light_up_cold(const struct nvidia_card *card,
+                                    const struct nvidia_gsp_output *o,
+                                    volatile uint8_t *mem, nvidia_log_fn log)
+{
+    struct nv_head_setup head =
+        nv_head_from_timing(NV_HEAD_ACTIVE, o->display_id, &o->timing);
+    nv_log_head(log, &head, "холодная головка 0 план");
+    uint32_t sor = 0;
+    const char *err = nv_assign_sor(card, o->display_id, 0, &sor, log);
+    if (err)
+        return err;
+    nvidia_gsp_log_value(log, "SOR внешнего монитора", sor);
+    nvidia_gsp_log_value(log, "протокол внешнего монитора", o->protocol);
+    if (o->display_port) {
+        struct nvidia_dp_link link;
+        err = nvidia_dp_train(card, o->display_id, &o->timing, &link, log);
+        if (err)
+            return err;
+        err = nvidia_dp_config_stream(card, NV_HEAD_ACTIVE, sor,
+                                      o->protocol, &o->timing, &link, log);
+        if (err)
+            return err;
+    } else {
+        err = nv_enable_hdmi(card, o->display_id, log);
+        if (err)
+            return err;
+    }
+    struct nvidia_state_regs regs = nvidia_read_state_regs(card);
+    struct nvidia_card_state s = nvidia_decode_state(&regs);
+    err = nv_write_objects(card, nvidia_usable_fb_bytes(card->chip.chipset, &s));
+    if (err)
+        return err;
+    err = nv_write_luts(card);
+    if (err)
+        return err;
+    nv_fill_second(mem, o->timing.width, o->timing.height);
+    // Только теперь попытка необратима. Всё, что отказало раньше, можно повторить без выключения.
+    nv_d.tried = true;
+    err = nv_open_channels(card, log);
+    if (err)
+        return err;
+    return nv_commit_head0(card, head, sor, o->protocol, log);
+}
+
+// Холодный выход физически на головке 0, но при регистрации ему дали маску
+// второй головки (выход был тёмным). Возвращаем подключённый коннектор с
+// совпадающим режимом на crtc 0, иначе DRM-modeset уйдёт в неподдерживаемый.
+static void nv_fix_cold_connector(const struct nvidia_card *card,
+                                  const struct nvidia_gsp_output *o)
+{
+    struct drm_device *dev = card ? card->drm : NULL;
+    if (!dev)
+        return;
+    for (int i = 0; i < dev->connector_count; ++i) {
+        struct drm_connector_info *c = &dev->connectors[i];
+        if (!c->connected || c->crtc_mask != 2u)
+            continue;
+        if (c->mode_count == 0) {
+            c->crtc_mask = 1u;
+            return;
+        }
+        for (int m = 0; m < c->mode_count; ++m) {
+            if (c->modes[m].width == o->timing.width &&
+                c->modes[m].height == o->timing.height) {
+                c->crtc_mask = 1u;
+                return;
+            }
+        }
+    }
 }
 
 const char *nvidia_disp_prepare_memory(const struct nvidia_card *card,
@@ -1450,6 +1575,8 @@ const char *nvidia_disp_cursor_enable(nvidia_log_fn log)
     if (!nv_d.lit)
         return "нет каналов дисплея";
     for (int h = 0; h < NV_HEADS; ++h) {
+        if (nv_d.cold && h == (int)NV_HEAD_SECOND)
+            continue; /* холодной головки 1 нет: курсор только на внешнем */
         uint64_t at = NV_VRAM_CURSOR + (uint64_t)h * NV_CURSOR_STEP_V;
         nv_d.cursor_image[h] = nv_vram_map(&nv_d.card, at, NV_CURSOR_STEP_V);
         if (!nv_d.cursor_image[h])
@@ -1475,8 +1602,11 @@ const char *nvidia_disp_cursor_enable(nvidia_log_fn log)
     nv_kick(&nv_d.card, &nv_d.core);
     if (!nv_wait_update(notify, "уведомление курсора", log)) {
         nv_log_cursor_state(log);
-        for (int h = 0; h < NV_HEADS; ++h)
+        for (int h = 0; h < NV_HEADS; ++h) {
+            if (nv_d.cold && h == (int)NV_HEAD_SECOND)
+                continue;
             nv_cursor_point(h, 0, 0);
+        }
         if (!nv_wait_update(notify, "уведомление курсора, второй UPDATE", log)) {
             nv_log_cursor_state(log);
             nv_d.cursor_failed = true;
@@ -1492,6 +1622,11 @@ const char *nvidia_disp_cursor_enable(nvidia_log_fn log)
 bool nvidia_disp_lit(void)
 {
     return nv_d.lit;
+}
+
+bool nvidia_disp_cold(void)
+{
+    return nv_d.cold;
 }
 
 volatile uint8_t *nvidia_second_fb(uint32_t *w_out, uint32_t *h_out)
@@ -1537,6 +1672,62 @@ struct nvidia_second_screen nvidia_gsp_second_screen(const struct nvidia_card *c
     }
     nvidia_gsp_log_value(log, "включаю выход", o->display_id);
     uint64_t bytes = (uint64_t)o->timing.width * o->timing.height * 4;
+    {
+        /* Головка 0 тёмная (GOP живёт на другой карте - Intel): внешний выход
+           зажигаем холодно на головку 0 кадром NV_VRAM_FIRST. Дальше его
+           ведёт обычный путь головки 0 (apply_mode, flip, CardBlit). */
+        struct nv_head_setup arm;
+        uint32_t busy_sors = 0;
+        if (nv_read_arm_head(card, &arm, &busy_sors) != NULL) {
+            volatile uint8_t *cmem = (volatile uint8_t *)nvidia_vram_map(
+                card, NV_VRAM_FIRST, bytes, true);
+            if (!cmem) {
+                r.problem = "кадр не отобразился";
+                return r;
+            }
+            r.problem = nv_light_up_cold(card, o, cmem, log);
+            if (r.problem)
+                nv_log_channel_error(card, log);
+            nvidia_gsp_restore_bar1(card, log);
+            nvidia_gsp_drain_messages(log);
+            if (r.problem)
+                return r;
+            nv_d.lit = true;
+            nv_d.cold = true;
+            nv_d.active_display_id = o->display_id;
+            nv_d.card = *card;
+            r.ok = true;
+            r.cold = true;
+            nvidia_gsp_keep_draining();
+            r.width = o->timing.width;
+            r.height = o->timing.height;
+            nvidia_gsp_log_value(log, "голова 0 после, растр",
+                                 nvidia_reg_read(card->bar0, NV_HEAD_ARM + 0x64));
+            nvidia_gsp_log_value(log, "частота внешнего, мГц",
+                                 nv_head_milli_hz(card, NV_HEAD_ACTIVE));
+            volatile uint8_t *cspare = (volatile uint8_t *)nvidia_vram_map(
+                card, NV_VRAM_FIRST_SPARE, bytes, true);
+            nvidia_ce_register_frame(cmem, NV_VRAM_FIRST, bytes);
+            if (cspare)
+                nvidia_ce_register_frame(cspare, NV_VRAM_FIRST_SPARE, bytes);
+            /* Экспорт для WM (CardBlit-цель): первый экран этой карты. */
+            nv_d.first_mem = cmem;
+            nv_d.first_w = o->timing.width;
+            nv_d.first_h = o->timing.height;
+            if (card->drm) {
+                /* Единственный экран карты - primary её DRM-устройства;
+                   коннектор возвращаем с маски второй головки на crtc 0. */
+                nvidia_register_vram_fb(card->drm, o->timing.width,
+                                        o->timing.height,
+                                        o->timing.width * 4, NV_VRAM_FIRST,
+                                        true, true);
+                nv_fix_cold_connector(card, o);
+            }
+            klog_loginfo("[nvidia] внешний монитор %s %ux%u (холодная головка 0)\n\r",
+                         o->name[0] ? o->name : "?", r.width, r.height);
+            return r;
+        }
+    }
     volatile uint8_t *mem =
         (volatile uint8_t *)nvidia_vram_map(card, NV_VRAM_SECOND, bytes, true);
     uint32_t first_view = nvidia_reg_read(card->bar0, NV_HEAD_ARM + NV_HEAD_VIEW_OUT);
