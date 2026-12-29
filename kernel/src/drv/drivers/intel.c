@@ -159,8 +159,9 @@ static void ensure_plane(int pipe, const struct limine_framebuffer *fb) {
    PLL прошивки (перепрограммировать чужой DPLL нельзя - он может питать
    активный первый выход) -> DP link training -> свой кадр в RAM
    (pmm_alloc) -> обычный modeset в intel_start, как у GOP-выходов.
-   HDMI без AUX не обучаем (нужен свой TMDS-PLL): только пробуем EDID
-   битбэнгом GPIO ради диагностики в логе.
+   HDMI обучаем (TMDS): EDID битбэнгом GPIO, пиксельклок программируем
+   в свободный PLL порта. На вер>=11 пробуем также USB-C DP alt-mode
+   (TC-порты, MG/DKL PLL).
    ===================================================================== */
 
 static void spin_iters(uint32_t n) {
@@ -171,6 +172,47 @@ static void spin_iters(uint32_t n) {
 }
 
 static void ms_spin(uint32_t ms) { spin_iters(ms * 3000u); }
+
+static void rmw_bits(uint64_t reg, uint32_t clear, uint32_t set) {
+    mmio_write(reg, (mmio_read(reg) & ~clear) | set);
+}
+
+static bool poll_bit_set(uint64_t reg, uint32_t bit, uint32_t iters) {
+    for (uint32_t i = 0; i < iters; i++)
+        if (mmio_read(reg) & bit)
+            return true;
+    return false;
+}
+
+/* TRANS_CLK_SEL: транскодер получает часы порта */
+static void trans_clock_sel(int port, int pipe) {
+    uint64_t tcs = 0x46140u + (uint32_t)pipe * 4u;
+    uint32_t v = mmio_read(tcs);
+    if (g_ver >= 12) {
+        v &= ~(0xFu << 28);
+        v |= ((uint32_t)(port + 1)) << 28;
+    } else {
+        v &= ~(7u << 29);
+        v |= ((uint32_t)(port + 1)) << 29;
+    }
+    mmio_write(tcs, v);
+}
+
+/* ICL+: снять DDI_CLK_OFF combo-порта в DPCLKA_CFGCR0 */
+static void clear_dpclka_off_combo(int port) {
+    if (g_ver < 11)
+        return;
+    static const uint8_t bits[4] = {10, 11, 24, 4}; /* ICL_DPCLKA_CFGCR0_DDI_CLK_OFF */
+    rmw_bits(0x164280u, 1u << bits[port & 3], 0);
+}
+
+/* ICL+: снять TC_CLK_OFF TC-порта в DPCLKA_CFGCR0 */
+static void clear_dpclka_off_tc(int tc) {
+    if (g_ver < 11)
+        return;
+    uint32_t bit = tc < 3 ? (1u << (tc + 12)) : (1u << (tc - 3 + 21));
+    rmw_bits(0x164280u, bit, 0);
+}
 
 static bool pw_on(uint32_t reg, int idx, const char *what) {
     uint32_t req = 2u << (2 * idx);
@@ -456,7 +498,7 @@ static uint32_t skl_cfgcr_mbps(int id) { /* SKL DPLL1..3: cfgcr по 8 байт 
     if (!p0 || !p1 || !p2)
         return 0;
     uint32_t dco = (c1 & 0x1FFu) * 24000u + (((c1 >> 9) & 0x7FFFu) * 24000u) / 0x8000u;
-    return dco / (5u * p0 * p1 * p2) / 1000u;
+    return dco / (5u * p0 * p1 * p2) / 100u; /* Mbps = port_clock/100 */
 }
 
 static uint32_t combo_cfgcr_mbps(uint32_t cfg0_addr) { /* ICL/TGL combo PLL */
@@ -464,12 +506,14 @@ static uint32_t combo_cfgcr_mbps(uint32_t cfg0_addr) { /* ICL/TGL combo PLL */
     uint32_t c1 = mmio_read(cfg0_addr + 4);
     uint32_t p0v = (c1 >> 2) & 0xFu;
     uint32_t p0 = (p0v == 1) ? 2 : (p0v == 2) ? 3 : (p0v == 4) ? 5 : (p0v == 8) ? 7 : 0;
-    uint32_t p2 = (c1 >> 6) & 7u;
+    uint32_t p2f = (c1 >> 6) & 7u;
+    uint32_t p2 = p2f == 1 ? 1 : p2f == 2 ? 2 : p2f == 4 ? 3 : 0; /* KDIV_3 поле=4 */
     uint32_t p1 = (c1 & (1u << 9)) ? ((c1 >> 10) & 0xFFu) : 1;
     if (!p0 || !p1 || !p2)
         return 0;
-    uint32_t dco = (c0 & 0x3FFu) * 24000u + (((c0 >> 10) & 0x7FFFu) * 24000u) / 0x8000u;
-    return dco / (5u * p0 * p1 * p2) / 1000u;
+    uint32_t frac = (c0 >> 10) & 0x7FFFu; /* ref=24 МГц: WA 38.4 МГц не действует */
+    uint32_t dco = (c0 & 0x3FFu) * 24000u + (frac * 24000u) / 0x8000u;
+    return dco / (5u * p0 * p1 * p2) / 100u; /* Mbps = port_clock/100 */
 }
 
 static uint32_t wrpll_bdw_mbps(int pll) { /* BDW WRPLL_CTL1/2 */
@@ -481,7 +525,7 @@ static uint32_t wrpll_bdw_mbps(int pll) { /* BDW WRPLL_CTL1/2 */
     uint32_t nn = (v >> 16) & 0xFFu;
     if (!r || !pd)
         return 0;
-    return (refclk * nn / 10u) / (pd * r) * 2u / 1000u;
+    return (refclk * nn / 10u) / (pd * r) * 2u / 100u; /* Mbps = port_clock/100 */
 }
 
 static uint32_t spll_mbps_read(void) {
@@ -490,9 +534,9 @@ static uint32_t spll_mbps_read(void) {
 }
 
 static uint32_t mg_mbps(int tc) { /* ICL MG PLL: tc 0=TC1, 1=TC2 */
-    uint32_t d0 = mmio_read(tc == 0 ? 0x168A00u : 0x169A00u);
-    uint32_t d1 = mmio_read(tc == 0 ? 0x168A04u : 0x169A04u);
-    uint32_t hs = mmio_read(tc == 0 ? 0x1688D4u : 0x1698D4u);
+    uint32_t d0 = mmio_read(0x168A00u + (uint32_t)tc * 0x1000u);
+    uint32_t d1 = mmio_read(0x168A04u + (uint32_t)tc * 0x1000u);
+    uint32_t hs = mmio_read(0x1688D4u + (uint32_t)tc * 0x1000u);
     uint32_t m1 = d1 & 0xFu;
     uint32_t m2i = d0 & 0xFFu;
     uint32_t m2f = (d0 & (1u << 30)) ? ((d0 >> 8) & 0x3FFFFFu) : 0;
@@ -506,7 +550,7 @@ static uint32_t mg_mbps(int tc) { /* ICL MG PLL: tc 0=TC1, 1=TC2 */
     uint64_t tmp = (uint64_t)m1 * m2i * 24000ull +
                    (((uint64_t)m1 * m2f * 24000ull) >> 22);
     tmp /= (5ull * div1 * div2);
-    return (uint32_t)(tmp / 1000u);
+    return (uint32_t)(tmp / 100u); /* Mbps = port_clock/100 */
 }
 
 static uint32_t pll_link_mbps(int port) {
@@ -524,17 +568,12 @@ static uint32_t pll_link_mbps(int port) {
         }
     }
     if (g_ver == 11) {
-        /* комбо-порты ICL питаются от MG PLL; берём залоченный */
-        int tc0 = port > 0 ? 1 : 0;
-        for (int tc = tc0; tc >= 0; tc--) {
-            uint32_t en = mmio_read(tc == 0 ? 0x46030u : 0x46034u);
-            if (en & (1u << 30)) {
-                uint32_t f = mg_mbps(tc);
-                if (f)
-                    return f;
-            }
-        }
-        return mg_mbps(tc0);
+        /* ICL: combo DPLL0/1 выбираются полями DPCLKA_CFGCR0 (2 бита на порт) */
+        uint32_t dpc = mmio_read(0x164280u);
+        uint32_t sel = (dpc >> ((uint32_t)(port & 3) * 2u)) & 3u;
+        if (sel <= 1)
+            return combo_cfgcr_mbps(0x164000u + sel * 0x80u);
+        return 0;
     }
     /* TGL+: DDI_CLK_SEL в том же регистре (поле b31:28), PLL - combo DPLL0/1 */
     {
@@ -704,7 +743,8 @@ static uint64_t tp_ctl_reg(int port, int pipe) {
     return 0x64040u + (uint32_t)port * 0x100u;
 }
 
-static bool dp_port_up(int port, int pipe, uint32_t mbps, int lanes) {
+/* tc<0: combo-порт; tc>=0: USB-C TC-порт (port тогда равен 3+tc) */
+static bool dp_port_up(int port, int pipe, uint32_t mbps, int lanes, int tc) {
     uint64_t bufctl = 0x64000u + (uint32_t)port * 0x100u;
     uint64_t tpctl = tp_ctl_reg(port, pipe);
     /* DDI_BUF_CTL: EMP/stagger прошивки сохраняем, ставим rate/width/enable */
@@ -733,17 +773,7 @@ static bool dp_port_up(int port, int pipe, uint32_t mbps, int lanes) {
     v &= ~(7u << 8);
     v |= (3u << 8); /* NORMAL */
     mmio_write(tpctl, v);
-    /* TRANS_CLK_SEL: транскодер <- часы этого порта */
-    uint64_t tcs = 0x46140u + (uint32_t)pipe * 4u;
-    v = mmio_read(tcs);
-    if (g_ver >= 12) {
-        v &= ~(0xFu << 28);
-        v |= ((uint32_t)(port + 1)) << 28;
-    } else {
-        v &= ~(7u << 29);
-        v |= ((uint32_t)(port + 1)) << 29;
-    }
-    mmio_write(tcs, v);
+    trans_clock_sel(port, pipe);
     /* TRANS_DDI_FUNC_CTL: порт + SST + ширина линий + enable (BPC=8) */
     uint64_t tfc = 0x60400u + (uint32_t)pipe * 0x1000u;
     v = mmio_read(tfc);
@@ -756,16 +786,11 @@ static bool dp_port_up(int port, int pipe, uint32_t mbps, int lanes) {
     }
     v |= (2u << 24) | ((uint32_t)(lanes - 1) << 1) | (1u << 31);
     mmio_write(tfc, v);
-    /* TGL+: снять DDI_CLK_OFF, если прошивка оставила часы порта выключенными */
-    if (g_ver >= 12) {
-        static const uint8_t offbits[4] = {10, 11, 24, 4}; /* ICL_DPCLKA_CFGCR0 */
-        uint32_t offbit = 1u << offbits[port & 3];
-        uint32_t dpc = mmio_read(0x164280u);
-        if (dpc & offbit) {
-            mmio_write(0x164280u, dpc & ~offbit);
-            kprintf(0, "[intel] DPCLKA: снят DDI_CLK_OFF порта %c\r\n", 'A' + port);
-        }
-    }
+    /* ICL+: снять DDI_CLK_OFF, если прошивка оставила часы порта выключенными */
+    if (tc >= 0)
+        clear_dpclka_off_tc(tc);
+    else
+        clear_dpclka_off_combo(port);
     return true;
 }
 
@@ -850,135 +875,970 @@ static uint8_t bb_read_byte(bool nack) {
     bb_sda(1);
     return b;
 }
-static bool hdmi_edid_probe(int gpio_pin) {
+static bool hdmi_edid_read(int gpio_pin, uint8_t *edid, int cap, int *nblocks_out) {
     static const uint8_t magic[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-    uint8_t buf[128];
     bb_reg = 0xC5010u + (uint32_t)gpio_pin * 4u; /* PCH_DISPLAY_BASE + GPIO */
     bb_dir(1, 1);
-    bb_start();
-    if (!bb_write_byte(0xA0) || !bb_write_byte(0)) {
+    *nblocks_out = 0;
+    for (int blk = 0; blk < 2; blk++) {
+        int base = blk * 128;
+        if (base + 128 > cap)
+            break;
+        bool last_block = (blk == 1); /* блок0: NACK на байте 127 допустим, STOP завершает */
+        bb_start();
+        if (!bb_write_byte(0xA0) || !bb_write_byte((uint8_t)base)) {
+            bb_stop();
+            return *nblocks_out >= 1;
+        }
+        bb_start();
+        if (!bb_write_byte(0xA1)) {
+            bb_stop();
+            return *nblocks_out >= 1;
+        }
+        for (int i = 0; i < 128; i++)
+            edid[base + i] = bb_read_byte(last_block && i == 127);
         bb_stop();
-        return false;
+        if (blk == 0) {
+            uint8_t sum = 0;
+            if (memcmp(edid, magic, 8) != 0)
+                return false;
+            for (int i = 0; i < 128; i++)
+                sum = (uint8_t)(sum + edid[i]);
+            if (sum != 0)
+                return false;
+            *nblocks_out = 1;
+            if (edid[126] == 0)
+                break;
+        } else {
+            *nblocks_out = 2;
+        }
     }
-    bb_start();
-    if (!bb_write_byte(0xA1)) {
-        bb_stop();
-        return false;
-    }
-    for (int i = 0; i < 128; i++)
-        buf[i] = bb_read_byte(i == 127);
-    bb_stop();
-    return memcmp(buf, magic, 8) == 0;
+    return *nblocks_out >= 1;
 }
 
-/* Поднять второй выход на транскодере B. Порты пробуем B, затем C. */
-static bool cold_second_output(void) {
-    const int pipe = 1; /* transcoder B всегда наш */
-    for (int port = 1; port <= 2; port++) {
-        uint8_t maxrate = 0, maxlane = 0;
-        wells_on(port);
-        if (dpcd_read_full(port, 0x001, &maxrate, 1) != 0 ||
-            dpcd_read_full(port, 0x002, &maxlane, 1) != 0) {
-            kprintf(0, "[intel] порт %c: DP-синк по AUX не отвечает (DPCD недоступен)\r\n",
-                    'A' + port);
-            continue;
+static bool hdmi_edid_probe(int gpio_pin) {
+    uint8_t buf[128];
+    int nb = 0;
+    return hdmi_edid_read(gpio_pin, buf, sizeof(buf), &nb);
+}
+
+/* =====================================================================
+   Программирование PLL для холодного поднятия выходов, у которых
+   прошивка не оставила подходящую частоту (DP с несовпадающей
+   частотой, HDMI с пиксельклоком TMDS, TC alt-mode на MG/DKL).
+   Чужие активные PLL не трогаем: выбирается свободный источник,
+   результат проверяется чтением частоты обратно.
+   Единицы везде - symbol clock в кГц (DP: линк/2, HDMI: пиксельклок).
+   В upstream-калькуляторах port_clock для DP равен symbol_khz/5
+   (линк 5.4G -> 540000), для HDMI - пиксельклоку в кГц как есть.
+   ===================================================================== */
+
+static uint64_t abs_diff64(uint64_t a, uint64_t b) { return a > b ? a - b : b - a; }
+
+struct wrpll_params {
+    uint32_t dco_integer;
+    uint32_t dco_fraction;
+    uint32_t qdiv_ratio;
+    uint32_t qdiv_mode;
+    uint32_t kdiv_field;
+    uint32_t pdiv_field;
+    uint32_t central_field; /* только SKL cfgcr2 */
+};
+
+/* Свободный WRPLL (порт не port): PORT_CLK_SEL значение 4/5 или -1 */
+static int wrpll_free_sel(int port) {
+    static const uint8_t cand[2] = {4, 5};
+    for (int i = 0; i < 2; i++) {
+        bool used = false;
+        for (int p = 0; p < 3; p++) {
+            if (p == port)
+                continue;
+            if (((mmio_read(0x46100u + (uint32_t)p * 4u) >> 29) & 7u) == cand[i])
+                used = true;
         }
-        uint32_t sink_mbps = maxrate == 0x1E ? 8100 : maxrate == 0x14 ? 5400 :
-                             maxrate == 0x0A ? 2700 : 1620;
-        int lanes = maxlane & 0x1F;
-        if (lanes > 4)
-            lanes = 4;
+        if (!used)
+            return cand[i];
+    }
+    return -1;
+}
+
+/* --- SKL..CML: расчёт WRPLL (cfgcr1/2) --- */
+struct skl_ctx {
+    uint64_t min_deviation;
+    uint64_t central_freq;
+    uint64_t dco_freq;
+    unsigned int p;
+};
+
+static void skl_try_divider(struct skl_ctx *ctx, uint64_t central_freq,
+                            uint64_t dco_freq, unsigned int divider) {
+    uint64_t deviation = (10000ull * abs_diff64(dco_freq, central_freq)) / central_freq;
+    if (dco_freq >= central_freq) {
+        if (deviation < 100 && deviation < ctx->min_deviation) {
+            ctx->min_deviation = deviation;
+            ctx->central_freq = central_freq;
+            ctx->dco_freq = dco_freq;
+            ctx->p = divider;
+        }
+    } else if (deviation < 600 && deviation < ctx->min_deviation) {
+        ctx->min_deviation = deviation;
+        ctx->central_freq = central_freq;
+        ctx->dco_freq = dco_freq;
+        ctx->p = divider;
+    }
+}
+
+static void skl_get_multipliers(unsigned int p, unsigned int *p0,
+                                unsigned int *p1, unsigned int *p2) {
+    *p0 = *p1 = *p2 = 0;
+    if (p % 2 == 0) {
+        unsigned int half = p / 2;
+        if (half == 1 || half == 2 || half == 3 || half == 5) { *p0 = 2; *p1 = 1; *p2 = half; }
+        else if (half % 2 == 0) { *p0 = 2; *p1 = half / 2; *p2 = 2; }
+        else if (half % 3 == 0) { *p0 = 3; *p1 = half / 3; *p2 = 2; }
+        else if (half % 7 == 0) { *p0 = 7; *p1 = half / 7; *p2 = 2; }
+    } else if (p == 3 || p == 9) { *p0 = 3; *p1 = 1; *p2 = p / 3; }
+    else if (p == 5 || p == 7) { *p0 = p; *p1 = 1; *p2 = 1; }
+    else if (p == 15) { *p0 = 3; *p1 = 1; *p2 = 5; }
+    else if (p == 21) { *p0 = 7; *p1 = 1; *p2 = 3; }
+    else if (p == 35) { *p0 = 7; *p1 = 1; *p2 = 5; }
+}
+
+static void skl_params_populate(struct wrpll_params *pr, uint64_t afe_hz, int ref_khz,
+                                uint64_t central_hz, uint32_t p0, uint32_t p1, uint32_t p2) {
+    uint64_t dco_freq;
+    pr->central_field = central_hz == 9600000000ull ? 0 : central_hz == 9000000000ull ? 1 : 3;
+    pr->pdiv_field = p0 == 1 ? 0 : p0 == 2 ? 1 : p0 == 3 ? 2 : 4;
+    pr->kdiv_field = p2 == 5 ? 0 : p2 == 2 ? 1 : p2 == 3 ? 2 : 3;
+    pr->qdiv_ratio = p1;
+    pr->qdiv_mode = p1 == 1 ? 0 : 1;
+    dco_freq = (uint64_t)p0 * p1 * p2 * afe_hz;
+    pr->dco_integer = (uint32_t)(dco_freq / ((uint64_t)ref_khz * 1000ull));
+    pr->dco_fraction = (uint32_t)(((dco_freq / (uint64_t)(ref_khz / 1000) -
+                                     (uint64_t)pr->dco_integer * 1000000ull) * 0x8000ull) / 1000000ull);
+}
+
+static bool skl_calculate_wrpll(uint32_t uport_khz, struct wrpll_params *out) {
+    static const uint64_t dco_central[3] = {8400000000ull, 9000000000ull, 9600000000ull};
+    static const uint8_t even_div[] = {4,6,8,10,12,14,16,18,20,24,28,30,32,36,40,42,44,
+                                       48,52,54,56,60,64,66,68,70,72,76,78,80,84,88,90,92,96,98};
+    static const uint8_t odd_div[] = {3,5,7,9,15,21,35};
+    const uint8_t *lists[2] = {even_div, odd_div};
+    const int counts[2] = {36, 7};
+    uint64_t afe = (uint64_t)uport_khz * 1000ull * 5ull; /* AFE clock, Гц */
+    struct skl_ctx ctx;
+    ctx.min_deviation = ~0ull;
+    ctx.central_freq = 0;
+    ctx.dco_freq = 0;
+    ctx.p = 0;
+    for (int d = 0; d < 2; d++) {
+        for (int c = 0; c < 3; c++) {
+            for (int i = 0; i < counts[d]; i++) {
+                skl_try_divider(&ctx, dco_central[c],
+                                (uint64_t)lists[d][i] * afe, lists[d][i]);
+                if (ctx.min_deviation == 0)
+                    goto done;
+            }
+        }
+        if (d == 0 && ctx.p)
+            break;
+    }
+done:
+    if (!ctx.p)
+        return false;
+    uint32_t p0, p1, p2;
+    skl_get_multipliers(ctx.p, &p0, &p1, &p2);
+    if (!p0 || !p1 || !p2)
+        return false;
+    skl_params_populate(out, afe, 24000, ctx.central_freq, p0, p1, p2);
+    return true;
+}
+
+static uint32_t link_rate_code(uint32_t symbol_khz) { /* DPLL_CTRL1 LINK_RATE */
+    return symbol_khz == 2700000 ? 0 : symbol_khz == 1350000 ? 1 :
+           symbol_khz == 810000 ? 2 : symbol_khz == 1620000 ? 3 :
+           symbol_khz == 1080000 ? 4 : symbol_khz == 2160000 ? 5 : 0;
+}
+
+static bool skl_program(int port, uint32_t symbol_khz, bool is_dp) {
+    if (is_dp) {
+        /* Сначала LCPLL-селект: фиксированные частоты, чужие PLL не трогаются */
+        uint32_t sel = symbol_khz == 810000 ? 2 : symbol_khz == 1350000 ? 1 :
+                       symbol_khz == 2700000 ? 0 : 99;
+        if (sel != 99) {
+            rmw_bits(0x46100u + (uint32_t)port * 4u, 7u << 29, sel << 29);
+            if (pll_link_mbps(port) * 1000u == symbol_khz * 2u) {
+                kprintf(0, "[intel] порт %c: DP частота выбрана LCPLL-селектом\r\n", 'A' + port);
+                return true;
+            }
+        }
+    }
+    int selval = wrpll_free_sel(port);
+    if (selval < 0) {
+        kprintf(0, "[intel] порт %c: свободного WRPLL нет (заняты другим выходом)\r\n", 'A' + port);
+        return false;
+    }
+    int id = selval == 4 ? 2 : 3; /* shared id: WRPLL1=DPLL2, WRPLL2=DPLL3 */
+    struct wrpll_params pr;
+    memset(&pr, 0, sizeof(pr));
+    if (!skl_calculate_wrpll(is_dp ? symbol_khz / 5 : symbol_khz, &pr)) {
+        kprintf(0, "[intel] порт %c: WRPLL не считается для %u kHz\r\n", 'A' + port, symbol_khz);
+        return false;
+    }
+    uint32_t ctrl1_6 = is_dp ? (1u | (link_rate_code(symbol_khz) << 1))
+                             : (1u | (1u << 5)); /* OVERRIDE | (HDMI_MODE) */
+    rmw_bits(0x6C058u, 0x3Fu << (id * 6), ctrl1_6 << (id * 6)); /* DPLL_CTRL1 */
+    mmio_write(0x6C040u + 8u * (uint32_t)(id - 1),
+               (1u << 31) | (pr.dco_fraction << 9) | pr.dco_integer);
+    mmio_write(0x6C044u + 8u * (uint32_t)(id - 1),
+               (pr.qdiv_ratio << 8) | (pr.qdiv_mode << 7) |
+               (pr.kdiv_field << 5) | (pr.pdiv_field << 2) | pr.central_field);
+    (void)mmio_read(0x6C040u + 8u * (uint32_t)(id - 1));
+    rmw_bits(id == 2 ? 0x46040u : 0x46060u, 0, 1u << 31); /* ctl ENABLE */
+    if (!poll_bit_set(0x6C060u, 1u << (id * 8), 1000000)) {
+        kprintf(0, "[intel] порт %c: DPLL%d не залочился\r\n", 'A' + port, id);
+        return false;
+    }
+    rmw_bits(0x46100u + (uint32_t)port * 4u, 7u << 29, (uint32_t)selval << 29);
+    return true;
+}
+
+/* --- BDW: расчёт WRPLL_CTL --- */
+static unsigned int hsw_budget(uint32_t clock_hz) {
+    switch (clock_hz) {
+    case 74250000: case 81000000: case 81081000: case 89012000: case 89100000:
+    case 108000000: case 108108000: case 111264000: case 111375000:
+    case 148352000: case 148500000: case 162000000: case 162162000:
+    case 222525000: case 222750000: case 296703000: case 297000000:
+        return 0;
+    case 233500000: case 245250000: case 247750000: case 253250000: case 298000000:
+        return 1500;
+    case 169128000: case 169500000: case 179500000: case 202000000:
+        return 2000;
+    case 256250000: case 262500000: case 270000000: case 272500000: case 273750000:
+    case 280750000: case 281250000: case 286000000: case 291750000:
+        return 4000;
+    case 267250000: case 268500000:
+        return 5000;
+    default:
+        return 1000;
+    }
+}
+
+struct hsw_rnp { unsigned int p, n2, r2; };
+
+static void hsw_update_rnp(uint64_t freq2k, unsigned int budget, unsigned int r2,
+                           unsigned int n2, unsigned int p, struct hsw_rnp *best) {
+    uint64_t a, b, c, d, diff, diff_best;
+    if (best->p == 0) {
+        best->p = p; best->n2 = n2; best->r2 = r2;
+        return;
+    }
+    a = freq2k * budget * p * r2;
+    b = freq2k * budget * best->p * best->r2;
+    diff = abs_diff64(freq2k * p * r2, 5400000ull * n2);
+    diff_best = abs_diff64(freq2k * best->p * best->r2, 5400000ull * best->n2);
+    c = 1000000ull * diff;
+    d = 1000000ull * diff_best;
+    if (a < c && b < d) {
+        if ((uint64_t)best->p * best->r2 * diff < (uint64_t)p * r2 * diff_best) {
+            best->p = p; best->n2 = n2; best->r2 = r2;
+        }
+    } else if (a >= c && b < d) {
+        best->p = p; best->n2 = n2; best->r2 = r2;
+    } else if (a >= c && b >= d) {
+        if ((uint64_t)n2 * best->r2 * best->r2 > (uint64_t)best->n2 * r2 * r2) {
+            best->p = p; best->n2 = n2; best->r2 = r2;
+        }
+    }
+}
+
+static bool hsw_calculate_wrpll(uint32_t uport_khz, unsigned *r2o, unsigned *n2o, unsigned *po) {
+    uint64_t freq2k = (uint64_t)uport_khz * 1000ull / 100;
+    unsigned int budget = hsw_budget(uport_khz * 1000u);
+    struct hsw_rnp best;
+    best.p = 0; best.n2 = 0; best.r2 = 0;
+    if (freq2k == 5400000ull) {
+        *n2o = 2; *po = 1; *r2o = 2;
+        return true;
+    }
+    for (unsigned int r2 = 2700u * 2 / 400 + 1; r2 <= 2700u * 2 / 48; r2++)
+        for (unsigned int n2 = 2400u * r2 / 2700 + 1; n2 <= 4800u * r2 / 2700; n2++)
+            for (unsigned int p = 2; p <= 64; p += 2)
+                hsw_update_rnp(freq2k, budget, r2, n2, p, &best);
+    if (!best.p)
+        return false;
+    *r2o = best.r2; *n2o = best.n2; *po = best.p;
+    return true;
+}
+
+static bool bdw_program(int port, uint32_t symbol_khz, bool is_dp) {
+    if (is_dp) {
+        uint32_t sel = symbol_khz == 810000 ? 2 : symbol_khz == 1350000 ? 1 :
+                       symbol_khz == 2700000 ? 0 : 99;
+        if (sel != 99) {
+            rmw_bits(0x46100u + (uint32_t)port * 4u, 7u << 29, sel << 29);
+            if (pll_link_mbps(port) * 1000u == symbol_khz * 2u)
+                return true;
+        }
+    }
+    int selval = wrpll_free_sel(port);
+    if (selval < 0)
+        return false;
+    unsigned r2, n2, p;
+    if (!hsw_calculate_wrpll(is_dp ? symbol_khz / 5 : symbol_khz, &r2, &n2, &p))
+        return false;
+    uint64_t reg = selval == 4 ? 0x46040u : 0x46060u;
+    mmio_write(reg, (1u << 31) | (3u << 28) | r2 | (p << 8) | (n2 << 16));
+    (void)mmio_read(reg);
+    spin_iters(400);
+    rmw_bits(0x46100u + (uint32_t)port * 4u, 7u << 29, (uint32_t)selval << 29);
+    return true;
+}
+
+/* --- ICL/TGL: MG (ver11) и DKL (ver12+) расчёт --- */
+struct mg_state {
+    uint32_t refclkin_ctl, coreclkctl1, hsclkctl;
+    uint32_t div0, div1, lf, frac_lock, ssc, bias, tdc_coldst;
+};
+
+static bool mg_find_divisors(uint32_t clock_khz, bool is_dp, bool is_dkl,
+                             uint32_t *dco_out, struct mg_state *st) {
+    static const uint8_t div1_vals[] = {7, 5, 3, 2};
+    uint32_t dco_min = is_dp ? 8100000u : 7992000u;
+    uint32_t dco_max = is_dp ? 8100000u : 10000000u;
+    for (unsigned i = 0; i < 4; i++) {
+        int div1 = div1_vals[i];
+        for (int div2 = 10; div2 > 0; div2--) {
+            uint32_t dco = (uint32_t)div1 * (uint32_t)div2 * clock_khz * 5u;
+            uint32_t a_divratio, tlinedrv, inputsel, hsdiv;
+            if (dco < dco_min || dco > dco_max)
+                continue;
+            if (div2 >= 2) {
+                a_divratio = is_dp ? 10 : 5;
+                tlinedrv = is_dkl ? 1 : 2;
+            } else {
+                a_divratio = 5;
+                tlinedrv = 0;
+            }
+            inputsel = is_dp ? 0 : 1;
+            hsdiv = div1 == 2 ? (0u << 12) : div1 == 3 ? (1u << 12) :
+                    div1 == 5 ? (2u << 12) : (3u << 12);
+            *dco_out = dco;
+            st->refclkin_ctl = 1u << 8; /* OD_2_MUX(1) */
+            st->coreclkctl1 = a_divratio << 8;
+            st->hsclkctl = (tlinedrv << 14) | (inputsel << 16) | hsdiv |
+                           ((uint32_t)div2 << 8);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mg_calc_state(uint32_t uport_khz, bool is_dp, bool is_dkl, struct mg_state *st) {
+    uint32_t dco;
+    memset(st, 0, sizeof(*st));
+    if (!mg_find_divisors(uport_khz, is_dp, is_dkl, &dco, st))
+        return false;
+    uint32_t m1div = 2;
+    uint32_t m2int = dco / (24000u * m1div);
+    if (m2int > 255) {
+        if (!is_dkl) {
+            m1div = 4;
+            m2int = dco / (24000u * m1div);
+        }
+        if (m2int > 255)
+            return false;
+    }
+    uint32_t rem = dco % (24000u * m1div);
+    uint32_t m2frac = (uint32_t)(((uint64_t)rem * (1ull << 22)) / (24000ull * m1div));
+    uint32_t iref_trim = 25; /* 24 МГц */
+    uint32_t tdc = (2u * 1000u * 100000u * 10u / (132u * 24000u) + 5u) / 10u;
+    uint32_t feedfw = rem > 0
+        ? (uint32_t)((uint64_t)m1div * 1000000ull * 100ull / ((uint64_t)dco * 3 / 10))
+        : 0;
+    uint32_t prop = dco >= 9000000u ? 5 : 4;
+    uint32_t intc = dco >= 9000000u ? 10 : 8;
+    if (is_dkl) {
+        st->div0 = (intc << 16) | (prop << 12) | (m1div << 8) | m2int;
+        st->div1 = (iref_trim << 16) | tdc;
+        st->ssc = (1u << 29) | (4u << 11); /* iref_ndiv=1, steplen=0, stepnum=4 */
+        st->bias = (m2frac ? (1u << 30) : 0) | (m2frac << 8);
+        st->tdc_coldst = feedfw; /* stepsize=0 */
+    } else {
+        st->div0 = (rem ? (1u << 30) : 0) | (m2frac << 8) | m2int;
+        st->div1 = (1u << 16) | (1u << 12) | (1u << 4) | m1div;
+        st->lf = (tdc << 24) | (1u << 20) | (1u << 16) | (intc << 8) | prop;
+        st->frac_lock = (1u << 18) | (1u << 16) | (10u << 11) | (1u << 10) | feedfw |
+                        (rem ? (1u << 8) : 0);
+        st->ssc = (2u << 26) | (4u << 10) | (1u << 9); /* TYPE=2, STEPNUM=4, FLLEN */
+        st->tdc_coldst = (1u << 27) | (2u << 17) | (1u << 16) | (1u << 2) | 3u;
+        st->bias = (3u << 30) | (0x3Fu << 24) | (10u << 16) | (1u << 15) |
+                   (12u << 8) | (4u << 5) | iref_trim;
+    }
+    return true;
+}
+
+static void mg_write_state(int tc, const struct mg_state *st) {
+    uint32_t base = 0x168A00u + (uint32_t)tc * 0x1000u;
+    rmw_bits(0x16892Cu + (uint32_t)tc * 0x1000u, 0x7u << 8, st->refclkin_ctl);
+    rmw_bits(0x1688D8u + (uint32_t)tc * 0x1000u, 0xFFu << 8, st->coreclkctl1);
+    rmw_bits(0x1688D4u + (uint32_t)tc * 0x1000u,
+             (0x3u << 14) | (1u << 16) | (0x3u << 12) | (0xFu << 8), st->hsclkctl);
+    mmio_write(base, st->div0);
+    mmio_write(base + 4, st->div1);
+    mmio_write(base + 8, st->lf);
+    mmio_write(base + 12, st->frac_lock);
+    mmio_write(base + 16, st->ssc);
+    rmw_bits(base + 20, ~0u, st->bias);
+    rmw_bits(base + 24, ~0u, st->tdc_coldst);
+    (void)mmio_read(base + 24);
+}
+
+/* DKL: банк выбирается HIP-индексом, адрес = база PHY + (offset & 0xFFF) */
+static void dkl_set_bank(int tc, uint32_t bank) {
+    uint32_t reg = tc < 4 ? 0x1010A0u : 0x1010A4u;
+    uint32_t shift = 8u * (uint32_t)(tc & 3);
+    rmw_bits(reg, 0xFu << shift, (bank & 0xFu) << shift);
+}
+static uint64_t dkl_addr(int tc, uint32_t off) {
+    return 0x168000u + (uint32_t)tc * 0x1000u + (off & 0xFFFu);
+}
+static uint32_t dkl_rd(int tc, uint32_t off) {
+    dkl_set_bank(tc, (off >> 12) & 0xFu);
+    return mmio_read(dkl_addr(tc, off));
+}
+static void dkl_rmw(int tc, uint32_t off, uint32_t clear, uint32_t set) {
+    dkl_set_bank(tc, (off >> 12) & 0xFu);
+    rmw_bits(dkl_addr(tc, off), clear, set);
+}
+
+static void dkl_write_state(int tc, const struct mg_state *st) {
+    dkl_rmw(tc, 0x212Cu, 0x7u << 8, st->refclkin_ctl);
+    dkl_rmw(tc, 0x20D8u, 0xFFu << 8, st->coreclkctl1);
+    dkl_rmw(tc, 0x20D4u, (0x3u << 14) | (1u << 16) | (0x3u << 12) | (0xFu << 8),
+            st->hsclkctl);
+    dkl_rmw(tc, 0x2200u, 0x1FFFFFu, st->div0);
+    dkl_rmw(tc, 0x2204u, (0x1Fu << 16) | 0xFFu, st->div1);
+    dkl_rmw(tc, 0x2210u, (0x7u << 29) | (0xFFu << 16) | (0x7u << 11) | (1u << 9),
+            st->ssc);
+    dkl_rmw(tc, 0x2214u, (1u << 30) | (0x3FFFFFu << 8), st->bias);
+    dkl_rmw(tc, 0x2218u, (0xFFu << 8) | 0xFFu, st->tdc_coldst);
+    (void)dkl_rd(tc, 0x2218u);
+}
+
+static uint32_t dkl_mbps(int tc) {
+    uint32_t d0 = dkl_rd(tc, 0x2200);
+    uint32_t bias = dkl_rd(tc, 0x2214);
+    uint32_t hs = dkl_rd(tc, 0x20D4);
+    uint32_t m1 = (d0 >> 8) & 0xFu;
+    uint32_t m2i = d0 & 0xFFu;
+    uint32_t m2f = (bias & (1u << 30)) ? ((bias >> 8) & 0x3FFFFFu) : 0;
+    uint32_t hd = (hs >> 12) & 3u;
+    uint32_t div1 = hd == 0 ? 2 : hd == 1 ? 3 : hd == 2 ? 5 : 7;
+    uint32_t div2 = (hs >> 8) & 0xFu;
+    if (!div2)
+        div2 = 1;
+    if (!m1)
+        return 0;
+    uint64_t tmp = (uint64_t)m1 * m2i * 24000ull +
+                   (((uint64_t)m1 * m2f * 24000ull) >> 22);
+    tmp /= (5ull * div1 * div2);
+    return (uint32_t)(tmp / 100ull); /* Mbps = port_clock/100 */
+}
+
+/* Запрограммировать MG/DKL PHY tc под symbol_khz (power -> запись -> enable; лок) */
+static bool mg_program_tc(int tc, uint32_t symbol_khz, bool is_dp) {
+    bool is_dkl = g_ver >= 12;
+    struct mg_state st;
+    if (!mg_calc_state(is_dp ? symbol_khz / 5 : symbol_khz, is_dp, is_dkl, &st)) {
+        kprintf(0, "[intel] TC%d: MG/DKL не считается для %u kHz\r\n", tc + 1, symbol_khz);
+        return false;
+    }
+    bool adlp = g_devid >= 0x4600 && g_devid <= 0x46FF;
+    uint32_t enreg = adlp ? 0x46038u + 8u * (uint32_t)tc : 0x46030u + 4u * (uint32_t)tc;
+    rmw_bits(enreg, 0, 1u << 27); /* POWER_ENABLE */
+    if (!poll_bit_set(enreg, 1u << 26, 300000)) {
+        kprintf(0, "[intel] TC%d: MG/DKL power не поднялся\r\n", tc + 1);
+        return false;
+    }
+    if (is_dkl)
+        dkl_write_state(tc, &st);
+    else
+        mg_write_state(tc, &st);
+    rmw_bits(enreg, 0, 1u << 31); /* ENABLE */
+    if (!poll_bit_set(enreg, 1u << 30, 600000)) {
+        kprintf(0, "[intel] TC%d: MG/DKL не залочился\r\n", tc + 1);
+        return false;
+    }
+    return true;
+}
+
+/* --- TGL+: combo PLL (DP - таблица, HDMI - расчёт) --- */
+static bool combo_free_dpll(int port, int *id_out) {
+    uint32_t dpc = mmio_read(0x164280u); /* DPCLKA_CFGCR0: поля DDI_CLK_SEL combo-портов */
+    for (int id = 0; id < 2; id++) {
+        bool used = false;
+        for (int p = 0; p < 3; p++) {
+            if (p == port)
+                continue;
+            uint32_t sel = (dpc >> ((uint32_t)(p & 3) * 2u)) & 3u;
+            if (sel == (uint32_t)id)
+                used = true;
+            if (g_ver >= 12) {
+                uint32_t cs = (mmio_read(0x46100u + (uint32_t)p * 4u) >> 28) & 0xFu;
+                if (cs == (uint32_t)(id + 1))
+                    used = true;
+            }
+        }
+        if (!used) {
+            *id_out = id;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void icl_get_multipliers(int bestdiv, int *pdiv, int *qdiv, int *kdiv) {
+    if (bestdiv % 2 == 0) {
+        if (bestdiv == 2) { *pdiv = 2; *qdiv = 1; *kdiv = 1; }
+        else if (bestdiv % 4 == 0) { *pdiv = 2; *qdiv = bestdiv / 4; *kdiv = 2; }
+        else if (bestdiv % 6 == 0) { *pdiv = 3; *qdiv = bestdiv / 6; *kdiv = 2; }
+        else if (bestdiv % 5 == 0) { *pdiv = 5; *qdiv = bestdiv / 10; *kdiv = 2; }
+        else if (bestdiv % 14 == 0) { *pdiv = 7; *qdiv = bestdiv / 14; *kdiv = 2; }
+    } else {
+        if (bestdiv == 3 || bestdiv == 5 || bestdiv == 7) {
+            *pdiv = bestdiv; *qdiv = 1; *kdiv = 1;
+        } else { *pdiv = bestdiv / 3; *qdiv = 1; *kdiv = 3; }
+    }
+}
+
+static bool icl_calculate_wrpll(uint32_t uport_khz, struct wrpll_params *out) {
+    static const int dividers[] = {2,4,6,8,10,12,14,16,18,20,24,28,30,32,36,40,
+                                   42,44,48,50,52,54,56,60,64,66,68,70,72,76,78,80,
+                                   84,88,90,92,96,98,100,102,3,5,7,9,15,21};
+    uint32_t afe = uport_khz * 5u;
+    uint32_t dco_min = 7998000, dco_max = 10000000, dco_mid = (dco_min + dco_max) / 2;
+    uint32_t best_dco = 0, best_cent = ~0u;
+    int best_div = 0;
+    for (unsigned i = 0; i < sizeof(dividers) / sizeof(dividers[0]); i++) {
+        uint32_t dco = afe * (uint32_t)dividers[i];
+        if (dco <= dco_max && dco >= dco_min) {
+            uint32_t cent = dco > dco_mid ? dco - dco_mid : dco_mid - dco;
+            if (cent < best_cent) {
+                best_cent = cent;
+                best_div = dividers[i];
+                best_dco = dco;
+            }
+        }
+    }
+    if (!best_div)
+        return false;
+    int pdiv = 0, qdiv = 0, kdiv = 0;
+    icl_get_multipliers(best_div, &pdiv, &qdiv, &kdiv);
+    if (!pdiv || !qdiv || !kdiv)
+        return false;
+    out->kdiv_field = kdiv == 1 ? 1 : kdiv == 2 ? 2 : 4;
+    out->pdiv_field = pdiv == 2 ? 1 : pdiv == 3 ? 2 : pdiv == 5 ? 4 : 8;
+    out->qdiv_ratio = (uint32_t)qdiv;
+    out->qdiv_mode = qdiv == 1 ? 0 : 1;
+    uint64_t d = ((uint64_t)best_dco << 15) / 24000ull;
+    out->dco_integer = (uint32_t)(d >> 15);
+    out->dco_fraction = (uint32_t)(d & 0x7fff);
+    out->central_field = 0;
+    return true;
+}
+
+static bool combo_program(int port, uint32_t symbol_khz, bool is_dp) {
+    /* upstream icl_dp_combo_pll_24MHz_values: поля уже регистровые значения */
+    static const struct { uint32_t symbol, dco_int, dco_frac, pdiv, kdiv, qdiv, qmode; } tbl[] = {
+        {540000, 0x151, 0x4000, 2, 1, 0, 0}, /* 5.4 */
+        {270000, 0x151, 0x4000, 2, 2, 0, 0}, /* 2.7 */
+        {162000, 0x151, 0x4000, 4, 2, 0, 0}, /* 1.62 */
+        {324000, 0x151, 0x4000, 4, 1, 0, 0}, /* 3.24 */
+        {216000, 0x168, 0x0000, 1, 2, 2, 1}, /* 2.16 */
+        {432000, 0x168, 0x0000, 1, 2, 0, 0}, /* 4.32 */
+        {648000, 0x195, 0x0000, 2, 1, 0, 0}, /* 6.48 */
+        {810000, 0x151, 0x4000, 1, 1, 0, 0}, /* 8.1 */
+    };
+    int id;
+    if (!combo_free_dpll(port, &id)) {
+        kprintf(0, "[intel] порт %c: свободного combo DPLL нет\r\n", 'A' + port);
+        return false;
+    }
+    struct wrpll_params pr;
+    memset(&pr, 0, sizeof(pr));
+    if (is_dp) {
+        bool found = false;
+        for (unsigned i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+            if (tbl[i].symbol == symbol_khz / 5) { /* таблица ключуется upstream port_clock */
+                pr.dco_integer = tbl[i].dco_int;
+                pr.dco_fraction = tbl[i].dco_frac;
+                pr.pdiv_field = tbl[i].pdiv;
+                pr.kdiv_field = tbl[i].kdiv;
+                pr.qdiv_ratio = tbl[i].qdiv;
+                pr.qdiv_mode = tbl[i].qmode;
+                found = true;
+                break;
+            }
+        }
+        if (!found && !icl_calculate_wrpll(symbol_khz / 5, &pr)) {
+            kprintf(0, "[intel] порт %c: combo DP для %u kHz не считается\r\n", 'A' + port, symbol_khz);
+            return false;
+        }
+    } else if (!icl_calculate_wrpll(symbol_khz, &pr)) { /* HDMI: port_clock = пиксельклок */
+        kprintf(0, "[intel] порт %c: combo PLL не считается для %u kHz\r\n", 'A' + port, symbol_khz);
+        return false;
+    }
+    uint32_t cfg0 = (pr.dco_fraction << 10) | (pr.dco_integer & 0x3FFu);
+    uint32_t cfg1 = (pr.qdiv_ratio << 10) | (pr.qdiv_mode << 9) |
+                    (pr.kdiv_field << 6) | (pr.pdiv_field << 2) |
+                    (g_ver >= 12 ? 0u : 3u); /* ICL: CENTRAL_FREQ_8400; TGL+: CFSELOVRD_NORMAL_XTAL */
+    uint32_t base = g_ver >= 12 ? (id == 0 ? 0x164284u : 0x16428Cu)
+                                : 0x164000u + (uint32_t)id * 0x80u;
+    uint32_t enreg = 0x46010u + 4u * (uint32_t)id;
+    rmw_bits(enreg, 0, 1u << 27);
+    if (!poll_bit_set(enreg, 1u << 26, 300000)) {
+        kprintf(0, "[intel] порт %c: combo DPLL%d power не поднялся\r\n", 'A' + port, id);
+        return false;
+    }
+    mmio_write(base, cfg0);
+    mmio_write(base + 4, cfg1);
+    (void)mmio_read(base + 4);
+    rmw_bits(enreg, 0, 1u << 31);
+    if (!poll_bit_set(enreg, 1u << 30, 600000)) {
+        kprintf(0, "[intel] порт %c: combo DPLL%d не залочился\r\n", 'A' + port, id);
+        return false;
+    }
+    /* выбор PLL на порт - полями DPCLKA_CFGCR0 (отдельные RMW, как upstream) */
+    rmw_bits(0x164280u, 3u << ((uint32_t)(port & 3) * 2u),
+             (uint32_t)id << ((uint32_t)(port & 3) * 2u));
+    clear_dpclka_off_combo(port);
+    return true;
+}
+
+/* Запрограммировать PLL combo-порта и проверить чтением частоты */
+static bool pll_program(int port, uint32_t symbol_khz, bool is_dp) {
+    bool ok;
+    if (g_ver == 8)
+        ok = bdw_program(port, symbol_khz, is_dp);
+    else if (g_ver <= 10)
+        ok = skl_program(port, symbol_khz, is_dp);
+    else if (g_ver == 11) {
+        ok = combo_program(port, symbol_khz, is_dp);
+    } else {
+        ok = combo_program(port, symbol_khz, is_dp);
+    }
+    if (!ok)
+        return false;
+    uint32_t got = pll_link_mbps(port);
+    uint32_t want_mbps = symbol_khz * 2u / 1000u;
+    uint32_t diff = got > want_mbps ? got - want_mbps : want_mbps - got;
+    return got && diff * 100 <= want_mbps;
+}
+
+/* --- HDMI: включение порта (без link training, TMDS) --- */
+static bool hdmi_port_up(int port, int pipe) {
+    uint64_t bufctl = 0x64000u + (uint32_t)port * 0x100u;
+    uint32_t emp = (mmio_read(bufctl) >> 24) & 0xFu;
+    kprintf(0, "[intel] HDMI порт %c: DDI_BUF_CTL trans select = %u (прошивка)\r\n",
+            'A' + port, emp);
+    rmw_bits(bufctl, 0, (1u << 31) | 1u); /* ENABLE | INIT_DISPLAY_DETECTED */
+    trans_clock_sel(port, pipe);
+    uint64_t tfc = 0x60400u + (uint32_t)pipe * 0x1000u;
+    uint32_t v = mmio_read(tfc);
+    if (g_ver >= 12) {
+        v &= ~((0xFu << 27) | (7u << 24) | (7u << 20));
+        v |= ((uint32_t)(port + 1)) << 27;
+    } else {
+        v &= ~((7u << 28) | (7u << 24) | (7u << 20));
+        v |= ((uint32_t)port) << 28;
+    }
+    v |= (1u << 31); /* ENABLE; mode=HDMI(0), BPC=8, ширина - прошивочная */
+    mmio_write(tfc, v);
+    clear_dpclka_off_combo(port);
+    return true;
+}
+
+/* --- общий коммит холодного выхода --- */
+static bool cold_alloc_fb(const struct drm_mode_info *mode, uint8_t **virt_out,
+                          uint64_t *phys_out, size_t *pages_out, uint32_t *pitch_out) {
+    uint32_t pitch = (mode->width * 4u + 63u) & ~63u;
+    uint64_t bytes = (uint64_t)pitch * mode->height;
+    size_t pages = (size_t)((bytes + 4095) / 4096);
+    size_t pow2 = 1;
+    while (pow2 < pages)
+        pow2 <<= 1;
+    void *phys = pmm_alloc(pow2);
+    if (!phys)
+        return false;
+    uint8_t *virt = (uint8_t *)((uint64_t)(uintptr_t)phys + pmm_get_hhdmoffset());
+    memset(virt, 0, (size_t)bytes);
+    *virt_out = virt;
+    *phys_out = (uint64_t)(uintptr_t)phys;
+    *pages_out = pow2;
+    *pitch_out = pitch;
+    return true;
+}
+
+static void cold_commit_output(const struct drm_mode_info *mode, uint8_t *virt,
+                               uint64_t phys, size_t pages, uint32_t pitch) {
+    memset(&g_own_fb, 0, sizeof(g_own_fb));
+    g_own_fb.address = virt;
+    g_own_fb.width = mode->width;
+    g_own_fb.height = mode->height;
+    g_own_fb.pitch = pitch;
+    g_own_fb.bpp = 32;
+    g_own_fb.memory_model = LIMINE_FRAMEBUFFER_RGB;
+    g_own_fb.red_mask_size = 8;   g_own_fb.red_mask_shift = 16;
+    g_own_fb.green_mask_size = 8; g_own_fb.green_mask_shift = 8;
+    g_own_fb.blue_mask_size = 8;  g_own_fb.blue_mask_shift = 0;
+    g_fb[1] = &g_own_fb;
+    g_fb_phys[1] = phys;
+    g_fb_swaprb[1] = false;
+    g_own_pages = pages;
+    g_cold_mode = *mode;
+    g_cold_mode_valid = true;
+    g_second_own = true;
+    g_nfb = 2;
+}
+
+/* DP-линк на заданной скорости: сначала все линии синка, при неудаче - 2 линии */
+static bool cold_try_dp_link(int port, int pipe, uint32_t rate_mbps, int sink_lanes,
+                             struct cold_mode *modes, int nm, int tc, const char *pname) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int lanes = attempt == 0 ? sink_lanes : 2;
+        if (attempt == 1 && lanes >= sink_lanes)
+            break;
         if (lanes < 1)
             lanes = 1;
-        kprintf(0, "[intel] порт %c: DP-синк найден (макс %u Mbps, линий %d)\r\n",
-                'A' + port, sink_mbps, lanes);
-        uint8_t edid[256];
-        int nblocks = 0;
-        if (!edid_read_aux(port, edid, sizeof(edid), &nblocks)) {
-            kprintf(0, "[intel] порт %c: EDID по AUX не читается\r\n", 'A' + port);
-            continue;
-        }
-        struct cold_mode modes[8];
-        int nm = edid_modes(edid, nblocks, modes, 8);
-        if (nm == 0) {
-            kprintf(0, "[intel] порт %c: в EDID нет таймингов\r\n", 'A' + port);
-            continue;
-        }
-        uint32_t pll = pll_link_mbps(port);
-        if (!sink_supports(sink_mbps, pll)) {
-            kprintf(0, "[intel] порт %c: частота PLL %u Mbps синку не подходит (макс %u) - пробую SPLL\r\n",
-                    'A' + port, pll, sink_mbps);
-            pll = try_spll(port, sink_mbps);
-        }
-        if (!pll || !sink_supports(sink_mbps, pll)) {
-            kprintf(0, "[intel] порт %c: подходящую частоту линка получить не удалось (PLL=%u), пропуск\r\n",
-                    'A' + port, pll);
-            continue;
-        }
-        /* первый DTD, влезающий в линк: пиксельклок * 24 бит/пиксель, запас 5% */
+        if (lanes > 4)
+            lanes = 4;
         int pick = -1;
-        uint64_t cap = (uint64_t)pll * (uint64_t)lanes * 1000000ull * 95 / 100;
+        uint64_t cap = (uint64_t)rate_mbps * (uint64_t)lanes * 1000000ull * 95 / 100;
         for (int i = 0; i < nm; i++) {
-            uint64_t need = (uint64_t)modes[i].pc_khz * 1000ull * 24ull;
-            if (need <= cap) {
+            if ((uint64_t)modes[i].pc_khz * 1000ull * 24ull <= cap) {
                 pick = i;
                 break;
             }
         }
         if (pick < 0) {
-            kprintf(0, "[intel] порт %c: ни один режим EDID не влезает в %u Mbps x%d - беру первый\r\n",
-                    'A' + port, pll, lanes);
+            kprintf(0, "[intel] порт %s: ни один режим EDID не влезает в %u Mbps x%d - беру первый\r\n",
+                    pname, rate_mbps, lanes);
             pick = 0;
         }
         struct drm_mode_info *mode = &modes[pick].m;
-        uint32_t pitch = (mode->width * 4u + 63u) & ~63u;
-        uint64_t bytes = (uint64_t)pitch * mode->height;
-        size_t pages = (size_t)((bytes + 4095) / 4096);
-        size_t pow2 = 1;
-        while (pow2 < pages)
-            pow2 <<= 1;
-        void *phys = pmm_alloc(pow2);
-        if (!phys) {
-            kprintf(0, "[intel] порт %c: pmm_alloc кадра %ux%u не удался\r\n", 'A' + port,
+        uint8_t *virt;
+        uint64_t phys;
+        size_t pages;
+        uint32_t pitch;
+        if (!cold_alloc_fb(mode, &virt, &phys, &pages, &pitch)) {
+            kprintf(0, "[intel] порт %s: pmm_alloc кадра %ux%u не удался\r\n", pname,
                     (unsigned)mode->width, (unsigned)mode->height);
-            continue;
+            return false;
         }
-        uint8_t *virt = (uint8_t *)((uint64_t)(uintptr_t)phys + pmm_get_hhdmoffset());
-        memset(virt, 0, (size_t)bytes);
-        if (!dp_port_up(port, pipe, pll, lanes)) {
-            kprintf(0, "[intel] порт %c: обучение DP-линка не удалось\r\n", 'A' + port);
-            pmm_free(phys, pow2);
-            continue;
+        if (dp_port_up(port, pipe, rate_mbps, lanes, tc)) {
+            cold_commit_output(mode, virt, phys, pages, pitch);
+            kprintf(0, "[intel] второй выход поднят вручную: порт %s pipe B %ux%u линк %u Mbps x%d\r\n",
+                    pname, (unsigned)mode->width, (unsigned)mode->height, rate_mbps, lanes);
+            return true;
         }
-        memset(&g_own_fb, 0, sizeof(g_own_fb));
-        g_own_fb.address = virt;
-        g_own_fb.width = mode->width;
-        g_own_fb.height = mode->height;
-        g_own_fb.pitch = pitch;
-        g_own_fb.bpp = 32;
-        g_own_fb.memory_model = LIMINE_FRAMEBUFFER_RGB;
-        g_own_fb.red_mask_size = 8;   g_own_fb.red_mask_shift = 16;
-        g_own_fb.green_mask_size = 8; g_own_fb.green_mask_shift = 8;
-        g_own_fb.blue_mask_size = 8;  g_own_fb.blue_mask_shift = 0;
-        g_fb[1] = &g_own_fb;
-        g_fb_phys[1] = (uint64_t)(uintptr_t)phys;
-        g_fb_swaprb[1] = false;
-        g_own_pages = pow2;
-        g_cold_mode = *mode;
-        g_cold_mode_valid = true;
-        g_second_own = true;
-        g_nfb = 2;
-        kprintf(0, "[intel] второй выход поднят вручную: порт %c pipe B %ux%u линк %u Mbps x%d\r\n",
-                'A' + port, (unsigned)mode->width, (unsigned)mode->height, pll, lanes);
-        return true;
+        kprintf(0, "[intel] порт %s: обучение DP-линка (%u Mbps x%d) не удалось\r\n",
+                pname, rate_mbps, lanes);
+        pmm_free((void *)(uintptr_t)phys, pages);
     }
-    /* DP нигде не нашёлся: HDMI хотя бы диагностируем (TMDS не обучаем) */
-    if (hdmi_edid_probe(4)) /* DPB -> GPIO_4 */
-        kprintf(0, "[intel] порт B: HDMI-монитор виден (EDID по GPIO есть), но TMDS-обучение не реализовано\r\n");
-    if (hdmi_edid_probe(3)) /* DPC -> GPIO_3 */
-        kprintf(0, "[intel] порт C: HDMI-монитор виден (EDID по GPIO есть), но TMDS-обучение не реализовано\r\n");
     return false;
 }
+
+/* Попробовать DP на combo-порте port */
+static bool cold_try_dp(int port) {
+    const int pipe = 1;
+    char pname[8];
+    uint8_t maxrate = 0, maxlane = 0;
+    stbsp_snprintf(pname, sizeof(pname), "%c", 'A' + port);
+    if (dpcd_read_full(port, 0x001, &maxrate, 1) != 0 ||
+        dpcd_read_full(port, 0x002, &maxlane, 1) != 0) {
+        kprintf(0, "[intel] порт %s: DP-синк по AUX не отвечает (DPCD недоступен)\r\n", pname);
+        return false;
+    }
+    uint32_t sink_mbps = maxrate == 0x1E ? 8100 : maxrate == 0x14 ? 5400 :
+                         maxrate == 0x0A ? 2700 : 1620;
+    int lanes = maxlane & 0x1F;
+    if (lanes > 4)
+        lanes = 4;
+    if (lanes < 1)
+        lanes = 1;
+    kprintf(0, "[intel] порт %s: DP-синк найден (макс %u Mbps, линий %d)\r\n",
+            pname, sink_mbps, lanes);
+    uint8_t edid[256];
+    int nblocks = 0;
+    if (!edid_read_aux(port, edid, sizeof(edid), &nblocks)) {
+        kprintf(0, "[intel] порт %s: EDID по AUX не читается\r\n", pname);
+        return false;
+    }
+    struct cold_mode modes[8];
+    int nm = edid_modes(edid, nblocks, modes, 8);
+    if (nm == 0) {
+        kprintf(0, "[intel] порт %s: в EDID нет таймингов\r\n", pname);
+        return false;
+    }
+    uint32_t pll = pll_link_mbps(port);
+    if (!sink_supports(sink_mbps, pll)) {
+        kprintf(0, "[intel] порт %s: частота PLL %u Mbps синку не подходит (макс %u) - пробую SPLL/программирование\r\n",
+                pname, pll, sink_mbps);
+        pll = try_spll(port, sink_mbps);
+    }
+    if (!pll || !sink_supports(sink_mbps, pll)) {
+        static const uint32_t rates[4] = {8100, 5400, 2700, 1620};
+        for (int ri = 0; ri < 4 && !pll; ri++)
+            if (rates[ri] <= sink_mbps && pll_program(port, rates[ri] * 500, true))
+                pll = rates[ri];
+        if (pll)
+            kprintf(0, "[intel] порт %s: PLL запрограммирован на %u Mbps\r\n", pname, pll);
+    }
+    if (!pll || !sink_supports(sink_mbps, pll)) {
+        kprintf(0, "[intel] порт %s: подходящую частоту линка получить не удалось (PLL=%u), пропуск\r\n",
+                pname, pll);
+        return false;
+    }
+    return cold_try_dp_link(port, pipe, pll, lanes, modes, nm, -1, pname);
+}
+
+/* Попробовать HDMI на combo-порте port (EDID битбэнгом, TMDS) */
+static bool cold_try_hdmi(int port) {
+    const int pipe = 1;
+    char pname[8];
+    stbsp_snprintf(pname, sizeof(pname), "%c", 'A' + port);
+    int gpio = port == 1 ? 4 : 3; /* DPB->GPIO_4, DPC->GPIO_3 */
+    uint8_t edid[256];
+    int nblocks = 0;
+    if (!hdmi_edid_read(gpio, edid, sizeof(edid), &nblocks)) {
+        kprintf(0, "[intel] порт %s: HDMI EDID по GPIO не читается\r\n", pname);
+        return false;
+    }
+    struct cold_mode modes[8];
+    int nm = edid_modes(edid, nblocks, modes, 8);
+    if (nm == 0) {
+        kprintf(0, "[intel] порт %s: в HDMI EDID нет таймингов\r\n", pname);
+        return false;
+    }
+    int pick = -1;
+    for (int i = 0; i < nm; i++)
+        if (modes[i].pc_khz <= 340000) { /* TMDS без scrambling */
+            pick = i;
+            break;
+        }
+    if (pick < 0)
+        pick = 0;
+    struct drm_mode_info *mode = &modes[pick].m;
+    uint32_t pc = modes[pick].pc_khz;
+    kprintf(0, "[intel] порт %s: HDMI-монитор найден (%ux%u @ %u kHz)\r\n",
+            pname, (unsigned)mode->width, (unsigned)mode->height, pc);
+    uint32_t got = pll_link_mbps(port);
+    uint32_t want = pc / 1000;
+    uint32_t diff = got > want ? got - want : want - got;
+    if (!(got && diff * 200 <= want) && !pll_program(port, pc, false)) {
+        kprintf(0, "[intel] порт %s: PLL под TMDS %u kHz запрограммировать не удалось\r\n",
+                pname, pc);
+        return false;
+    }
+    uint8_t *virt;
+    uint64_t phys;
+    size_t pages;
+    uint32_t pitch;
+    if (!cold_alloc_fb(mode, &virt, &phys, &pages, &pitch)) {
+        kprintf(0, "[intel] порт %s: pmm_alloc кадра %ux%u не удался\r\n", pname,
+                (unsigned)mode->width, (unsigned)mode->height);
+        return false;
+    }
+    if (!hdmi_port_up(port, pipe)) {
+        pmm_free((void *)(uintptr_t)phys, pages);
+        return false;
+    }
+    cold_commit_output(mode, virt, phys, pages, pitch);
+    kprintf(0, "[intel] второй выход поднят вручную: порт %s pipe B HDMI %ux%u TMDS %u kHz\r\n",
+            pname, (unsigned)mode->width, (unsigned)mode->height, pc);
+    return true;
+}
+
+/* Попробовать USB-C DP alt-mode на TC-порте tc (0=TC1) */
+static bool cold_try_tc(int tc) {
+    const int pipe = 1;
+    int port = tc + 3; /* PORT_TC1 = PORT_D = 3 */
+    char pname[8];
+    stbsp_snprintf(pname, sizeof(pname), "TC%d", tc + 1);
+    wells_on(port); /* DDI + AUX wells (idx=port: TC1=3=порт D=AUX USBC1) */
+    uint8_t maxrate = 0, maxlane = 0;
+    if (dpcd_read_full(port, 0x001, &maxrate, 1) != 0 ||
+        dpcd_read_full(port, 0x002, &maxlane, 1) != 0) {
+        kprintf(0, "[intel] порт %s: DP-синк по AUX не отвечает (не DP alt-mode?)\r\n", pname);
+        return false;
+    }
+    uint32_t sink_mbps = maxrate == 0x1E ? 8100 : maxrate == 0x14 ? 5400 :
+                         maxrate == 0x0A ? 2700 : 1620;
+    int lanes = maxlane & 0x1F;
+    if (lanes > 4)
+        lanes = 4;
+    if (lanes < 1)
+        lanes = 1;
+    kprintf(0, "[intel] порт %s: DP-синк найден (макс %u Mbps, линий %d)\r\n",
+            pname, sink_mbps, lanes);
+    uint8_t edid[256];
+    int nblocks = 0;
+    if (!edid_read_aux(port, edid, sizeof(edid), &nblocks)) {
+        kprintf(0, "[intel] порт %s: EDID по AUX не читается\r\n", pname);
+        return false;
+    }
+    struct cold_mode modes[8];
+    int nm = edid_modes(edid, nblocks, modes, 8);
+    if (nm == 0) {
+        kprintf(0, "[intel] порт %s: в EDID нет таймингов\r\n", pname);
+        return false;
+    }
+    uint32_t pll = g_ver >= 12 ? dkl_mbps(tc) : mg_mbps(tc);
+    uint32_t symbol = 0;
+    if (sink_supports(sink_mbps, pll))
+        symbol = pll * 500;
+    if (!symbol) {
+        static const uint32_t rates[4] = {8100, 5400, 2700, 1620};
+        for (int ri = 0; ri < 4 && !symbol; ri++)
+            if (rates[ri] <= sink_mbps && mg_program_tc(tc, rates[ri] * 500, true))
+                symbol = rates[ri] * 500;
+        if (symbol) {
+            pll = symbol / 500;
+            kprintf(0, "[intel] порт %s: MG/DKL PLL запрограммирован на %u Mbps\r\n", pname, pll);
+        }
+    }
+    if (!symbol || !sink_supports(sink_mbps, pll)) {
+        kprintf(0, "[intel] порт %s: MG/DKL частота недоступна (PLL=%u), пропуск\r\n", pname, pll);
+        return false;
+    }
+    rmw_bits(0x46100u + (uint32_t)port * 4u, 0xFu << 28, 8u << 28); /* DDI_CLK_SEL = MG */
+    return cold_try_dp_link(port, pipe, pll, lanes, modes, nm, tc, pname);
+}
+
+/* Поднять второй выход: combo DP/HDMI на транскодере B, затем USB-C TC. */
+static bool cold_second_output(void) {
+    for (int port = 1; port <= 2; port++) {
+        wells_on(port);
+        if (cold_try_dp(port))
+            return true;
+        if (cold_try_hdmi(port))
+            return true;
+    }
+    if (g_ver >= 11) {
+        for (int tc = 0; tc < 4; tc++)
+            if (cold_try_tc(tc))
+                return true;
+    }
+    /* диагностика для лога, если так и не поднялось */
+    if (hdmi_edid_probe(4)) /* DPB -> GPIO_4 */
+        kprintf(0, "[intel] порт B: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n");
+    if (hdmi_edid_probe(3)) /* DPC -> GPIO_3 */
+        kprintf(0, "[intel] порт C: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n");
+    return false;
+}
+
 
 static int intel_probe(device_t *dev) {
     if (dev->vendor_id != 0x8086) return -1;
