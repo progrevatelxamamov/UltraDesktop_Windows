@@ -149,6 +149,7 @@ struct fb_info {
 void drm_init(void);
 struct drm_device *drm_register_device(const char *name,
                                        const struct drm_driver_ops *ops);
+void drm_unregister_device(struct drm_device *dev);
 struct drm_device *drm_get_device(int index);
 int drm_device_count(void);
 int drm_add_connector(struct drm_device *dev, const char *name, bool connected);

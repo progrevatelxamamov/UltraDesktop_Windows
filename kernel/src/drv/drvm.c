@@ -67,6 +67,13 @@ static bool driver_matches_device(const driver_t *driver, const device_t *dev) {
 
 bool first_init = true;
 
+#define DRV_PROBE_MAX_ATTEMPTS 3
+
+static bool dev_tombstoned(const device_t *dev) {
+    return dev->state == DEV_STATE_FAILED &&
+           dev->probe_attempts >= DRV_PROBE_MAX_ATTEMPTS;
+}
+
 void register_driver(driver_t *drv) {
     if (!drv) return;
 
@@ -91,7 +98,8 @@ void register_driver(driver_t *drv) {
 
     for (uint64_t i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
         if (!drvs_des[i]) continue;
-        if (drvs[i].driver == NO_DRIVER || drvs[i].state == DEV_STATE_UNINIT) {
+        if ((drvs[i].driver == NO_DRIVER || drvs[i].state == DEV_STATE_UNINIT) &&
+            !dev_tombstoned(&drvs[i])) {
             match_driver(&drvs[i]);
         }
     }
@@ -135,6 +143,12 @@ void match_driver(device_t *dev) {
 
     if (dev->driver != NO_DRIVER && dev->state == DEV_STATE_STARTED) return;
 
+    /* Проба падала уже DRV_PROBE_MAX_ATTEMPTS раз: не повторяем каждые 2 с
+       из rescan-потока - это давало бесконечный "Driver probe and start" и
+       дубли регистраций от побочных эффектов проб. Передёргивание создаёт
+       свежий UNINIT-девайс в pdupdate (счётчик сброшен memset-ом). */
+    if (dev_tombstoned(dev)) return;
+
     for (uint64_t i = 0; i < DRIVERS_MAX_COUNT; i++) {
         driver_t *driverc = drivers[i];
         if (!driverc) continue;
@@ -158,12 +172,20 @@ void match_driver(device_t *dev) {
                     if (dev->ops->remove) dev->ops->remove(dev);
                 } else {
                     dev->state = DEV_STATE_STARTED;
+                    dev->probe_attempts = 0;
                 }
             }
         } else {
             failed = true;
         }
         if (failed) {
+            klog_loginfo("Driver %s probe/start failed (attempt %u/%d): %s\n\r",
+                         driverc->name, dev->probe_attempts + 1,
+                         DRV_PROBE_MAX_ATTEMPTS, dev->name);
+            if (dev->probe_attempts + 1 >= DRV_PROBE_MAX_ATTEMPTS)
+                klog_loginfo("Driver probe tombstoned (no more retries): %s\n\r",
+                             dev->name);
+            dev->probe_attempts++;
             dev->state  = DEV_STATE_FAILED;
             dev->ops    = NULL;
             dev->priv   = NULL;
@@ -188,7 +210,7 @@ static void pci_rescan_thread(void *arg) {
 void drvm_init(void) {
     for (uint64_t i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
         if (!drvs_des[i]) continue;
-        if (drvs[i].driver == NO_DRIVER) {
+        if (drvs[i].driver == NO_DRIVER && !dev_tombstoned(&drvs[i])) {
             match_driver(&drvs[i]);
         }
     }

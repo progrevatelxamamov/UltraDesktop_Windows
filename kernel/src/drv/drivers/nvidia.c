@@ -821,6 +821,10 @@ static void nvidia_remove(device_t *dev)
         return;
     struct nvidia_card *card = (struct nvidia_card *)dev->priv;
     if (card) {
+        if (card->drm) {
+            drm_unregister_device(card->drm);
+            card->drm = NULL;
+        }
         for (int i = 0; i < g_card_count; i++) {
             if (g_cards[i] == card) {
                 g_cards[i] = g_cards[g_card_count - 1];
