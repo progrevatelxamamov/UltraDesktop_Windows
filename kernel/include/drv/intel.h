@@ -13,5 +13,7 @@ void intel_driver_register(void);
 bool intel_disp_lit(void);
 volatile uint8_t *intel_first_fb(uint32_t *w, uint32_t *h, uint32_t *pitch);
 volatile uint8_t *intel_second_fb(uint32_t *w, uint32_t *h, uint32_t *pitch);
+/* idx 0/1: кадр в порядке BGRx (нужен обмен R/B при выводе), иначе XRGB8888 */
+bool intel_fb_swaprb(int idx);
 
 #endif
