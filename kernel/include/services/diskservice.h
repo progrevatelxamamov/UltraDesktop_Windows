@@ -82,6 +82,13 @@ size_t disk_get_count(void);
 /* Итератор по всем дискам */
 void disk_foreach(void (*callback)(disk_t *d, void *ctx), void *ctx);
 
+/* Уведомление о появлении/исчезновении диска (hotplug).
+ * Вызывается синхронно из disk_register/disk_unregister (до free).
+ * Используется VFS для позднего automount корня с USB-флешки
+ * и для_detach монтирований при извлечении носителя. */
+typedef void (*disk_notify_fn)(void *ctx, disk_t *disk, bool added);
+void disk_set_notify_cb(disk_notify_fn cb, void *ctx);
+
 /* ========================================================================= */
 /* Операции чтения / записи (для VFS и файловых систем)                      */
 /* ========================================================================= */

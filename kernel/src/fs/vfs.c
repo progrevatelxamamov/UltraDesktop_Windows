@@ -9,6 +9,7 @@
 #include <services/diskservice.h>
 #include <services/partservice.h>
 #include <services/bootcmd.h>
+#include <services/bsod.h>
 #include <stdio.h>
 #include <stb.h>
 
@@ -30,6 +31,7 @@ static struct vfs_rec_mutex s_lock;
 static struct vfs_mount *s_mount_list;
 static struct vfs_fs_type *s_fs_list;
 static struct vfs_mount *s_root_mount;
+static bool              s_vfs_ready;
 static struct vfs_dentry *s_cwd_dentry;
 static struct vfs_dentry *s_cwd_list;
 static struct vfs_file *s_fd_table[VFS_MAX_FDS];
@@ -1757,6 +1759,130 @@ static void automount_disk(disk_t *disk)
     }
 }
 
+/* ========================================================================= */
+/* Hotplug: поздний automount (корень на USB-флешке, подошедшей после NVMe) */
+/* и detach монтирований при извлечении диска. Извлечение корневого       */
+/* носителя при смонтированной корневой ФС - критическая ошибка: BSOD.    */
+/* ========================================================================= */
+
+static bool mount_matches_disk(struct vfs_mount *mnt, const char *disk_name)
+{
+    const char *src = mnt->source;
+    if (!src || strncmp(src, "/dev/", 5) != 0)
+        return false;
+    size_t len = strlen(disk_name);
+    if (strncmp(src + 5, disk_name, len) != 0)
+        return false;
+    char c = src[5 + len];
+    return c == '\0' || c == 'p' || (c >= '0' && c <= '9');
+}
+
+static bool mount_is_busy(struct vfs_mount *mnt)
+{
+    for (int i = 0; i < VFS_MAX_FDS; i++) {
+        if (s_fd_table[i] && s_fd_table[i]->f_dentry &&
+            s_fd_table[i]->f_dentry->d_mount == mnt)
+            return true;
+    }
+    for (struct vfs_dentry *d = s_cwd_dentry; d; d = d->d_parent) {
+        if (d->d_mount == mnt)
+            return true;
+    }
+    return false;
+}
+
+/* s_lock уже удерживается */
+static void detach_mount_locked(struct vfs_mount *mnt)
+{
+    struct vfs_mount **link = &s_mount_list;
+    while (*link && *link != mnt)
+        link = &(*link)->mnt_next;
+    if (*link)
+        *link = mnt->mnt_next;
+    mnt->mnt_next = NULL;
+    struct vfs_super *sb = mnt->sb;
+    if (sb && sb->s_op && sb->s_op->put_super)
+        sb->s_op->put_super(sb);
+    struct vfs_dentry *mroot = mnt->mnt_root;
+    struct vfs_inode *root_inode = sb ? sb->s_root : NULL;
+    struct vfs_dentry *walk_list = mnt->mnt_walk_list;
+    free(mnt->source);
+    free(mnt->target);
+    free(sb);
+    free(mnt);
+    if (mroot) {
+        free(mroot->d_name);
+        free(mroot);
+    }
+    if (root_inode)
+        vfs_inode_put(root_inode);
+    vfs_dentry_put_chain(walk_list);
+}
+
+/* Возвращает биты: 1 - что-то отсоединено, 2 - отсоединён корневой mount */
+static int vfs_detach_disk_mounts(disk_t *disk)
+{
+    int flags = 0;
+    vfs_lock();
+    for (;;) {
+        struct vfs_mount *victim = NULL;
+        for (struct vfs_mount *m = s_mount_list; m; m = m->mnt_next) {
+            if (m == s_root_mount)
+                continue;
+            if (!mount_matches_disk(m, disk->name))
+                continue;
+            if (mount_is_busy(m)) {
+                kprintf(0, "[vfs] %s: mount %s занят, detach отложен\n\r",
+                        disk->name, m->target ? m->target : "?");
+                continue;
+            }
+            victim = m;
+            break;
+        }
+        if (!victim)
+            break;
+        kprintf(0, "[vfs] %s: detach mount %s on %s\n\r", disk->name,
+                victim->source ? victim->source : "?",
+                victim->target ? victim->target : "?");
+        if (victim->target && strcmp(victim->target, "/") == 0)
+            flags |= 2;
+        flags |= 1;
+        detach_mount_locked(victim);
+    }
+    vfs_unlock();
+    return flags;
+}
+
+static void vfs_disk_notify(void *ctx, disk_t *disk, bool added)
+{
+    (void)ctx;
+    if (!s_vfs_ready || !disk)
+        return;
+
+    if (added) {
+        /* Диск появился после vfs_init (USB-флешка с корнем,
+           подошедшая позже NVMe): перерезолвить корень по GUID
+           и смонтировать этот диск обычным automount-путём. */
+        kprintf(0, "[vfs] hotplug: disk %s appeared, automount\n\r", disk->name);
+        bootcmd_resolve();
+        automount_disk(disk);
+        return;
+    }
+
+    const struct boot_root_info *ri = bootcmd_root();
+    bool is_root_disk = ri && ri->resolved && ri->disk == disk;
+    bool root_mounted = ri && ri->mounted;
+    int flags = vfs_detach_disk_mounts(disk);
+    if (is_root_disk && (root_mounted || (flags & 2))) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "root device /dev/%s removed at runtime",
+                 ri->part_name[0] ? ri->part_name : disk->name);
+        bsod_panic("ULTRAOS: CRITICAL ERROR - ROOT FILESYSTEM LOST", detail);
+    }
+    if (is_root_disk)
+        bootcmd_set_root_mounted(false);
+}
+
 void vfs_init(void)
 {
     rec_mutex_init(&s_lock);
@@ -1810,4 +1936,8 @@ void vfs_init(void)
         if (r == 0)
             kprintf(0, "[vfs] tmpfs mounted on /dev/shm\n\r");
     }
+    /* С этого момента диски могут появляться/исчезать в рантайме
+       (USB hotplug, PCI rescan): VFS подхватывает их через notify. */
+    s_vfs_ready = true;
+    disk_set_notify_cb(vfs_disk_notify, NULL);
 }
