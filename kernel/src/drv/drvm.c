@@ -75,6 +75,18 @@ static bool dev_tombstoned(const device_t *dev) {
            dev->probe_attempts >= DRV_PROBE_MAX_ATTEMPTS;
 }
 
+/* Кого пробовать: НЕ по dev->driver. Успешный старт писал туда driver->type,
+   а у intel-i915-lite/nvidia type == 0 == NO_DRIVER == DEV_TYPE_UNKNOWN:
+   предикат "driver == NO_DRIVER" оставался истинным и после удачного старта,
+   rescan каждые 2 с перепроверял устройство (у Intel каждый раз полный
+   поиск HDMI - полминуты "зависания" и спам в лог), а guard на 16-й пробе
+   хоронил рабочий драйвер tombstone-ом. Правда о пробах - в state. */
+static bool dev_needs_probe(const device_t *dev) {
+    if (dev->state == DEV_STATE_STARTED || dev->state == DEV_STATE_PROBED)
+        return false;
+    return !dev_tombstoned(dev);
+}
+
 /* Попытки проб по идентичности устройства (vendor+product+BDF).
    Нужен, потому что pdupdate при флаппинге скана пересоздаёт device_t
    с memset-ом: probe_attempts в записи обнуляется, и tombstone по
@@ -144,8 +156,7 @@ void register_driver(driver_t *drv) {
 
     for (uint64_t i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
         if (!drvs_des[i]) continue;
-        if ((drvs[i].driver == NO_DRIVER || drvs[i].state == DEV_STATE_UNINIT) &&
-            !dev_tombstoned(&drvs[i])) {
+        if (dev_needs_probe(&drvs[i])) {
             match_driver(&drvs[i]);
         }
     }
@@ -187,7 +198,7 @@ void unregister_driver(const char name[DRV_NAME_MAX]) {
 void match_driver(device_t *dev) {
     if (!dev) return;
 
-    if (dev->driver != NO_DRIVER && dev->state == DEV_STATE_STARTED) return;
+    if (dev->state == DEV_STATE_STARTED || dev->state == DEV_STATE_PROBED) return;
 
     /* Проба падала уже DRV_PROBE_MAX_ATTEMPTS раз: не повторяем каждые 2 с
        из rescan-потока - это давало бесконечный "Driver probe and start" и
@@ -234,7 +245,10 @@ void match_driver(device_t *dev) {
                 } else {
                     dev->state = DEV_STATE_STARTED;
                     dev->probe_attempts = 0;
-                    if (guard) guard->failures = 0;
+                    if (guard) {
+                        guard->failures = 0;
+                        guard->probes = 0; /* успех не копит попыток к tombstone */
+                    }
                 }
             }
         } else {
@@ -276,7 +290,7 @@ static void pci_rescan_thread(void *arg) {
 void drvm_init(void) {
     for (uint64_t i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
         if (!drvs_des[i]) continue;
-        if (drvs[i].driver == NO_DRIVER && !dev_tombstoned(&drvs[i])) {
+        if (dev_needs_probe(&drvs[i])) {
             match_driver(&drvs[i]);
         }
     }
