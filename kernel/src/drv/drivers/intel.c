@@ -841,6 +841,12 @@ static void bb_sda(int hi) {
     mmio_write(bb_reg, v);
 }
 static int bb_sda_in(void) { return (int)((mmio_read(bb_reg) >> 12) & 1u); }
+static void bb_scl_release(void) { /* SCL hi + ожидание освобождения линии слейвом */
+    bb_scl(1);
+    for (int i = 0; i < 20000; i++)
+        if (mmio_read(bb_reg) & (1u << 4))
+            break;
+}
 static void bb_start(void) {
     bb_dir(1, 1);
     bb_sda(1);
@@ -864,13 +870,13 @@ static bool bb_write_byte(uint8_t b) {
     for (int i = 7; i >= 0; i--) {
         bb_sda((b >> i) & 1);
         bb_delay();
-        bb_scl(1);
+        bb_scl_release();
         bb_delay();
         bb_scl(0);
     }
     bb_dir(1, 0);
     bb_delay();
-    bb_scl(1);
+    bb_scl_release();
     bb_delay();
     bool ack = (bb_sda_in() == 0);
     bb_scl(0);
@@ -880,7 +886,7 @@ static uint8_t bb_read_byte(bool nack) {
     uint8_t b = 0;
     bb_dir(1, 0);
     for (int i = 0; i < 8; i++) {
-        bb_scl(1);
+        bb_scl_release();
         bb_delay();
         b = (uint8_t)((b << 1) | (uint8_t)bb_sda_in());
         bb_scl(0);
@@ -889,12 +895,24 @@ static uint8_t bb_read_byte(bool nack) {
     bb_dir(1, 1);
     bb_sda(nack ? 1 : 0);
     bb_delay();
-    bb_scl(1);
+    bb_scl_release();
     bb_delay();
     bb_scl(0);
     bb_sda(1);
     return b;
 }
+/* Индекс GPIO-регистра DDC-пинов порта (upstream intel_gmbus.c pin maps):
+   BDW/LPT и SKL/SPT: dpb=4 dpc=3 dpd=5 (dpa - только eDP panel);
+   ICL+ (ICP и новее): dpa=1 dpb=2 dpc=3 dpd=4. -1 = пинов нет/не знаем. */
+static int hdmi_ddc_gpio(int port) {
+    if (g_ver >= 11)
+        return port <= 3 ? port + 1 : -1;
+    if (port == 1) return 4;
+    if (port == 2) return 3;
+    if (port == 3) return 5;
+    return -1;
+}
+
 static bool hdmi_edid_read(int gpio_pin, uint8_t *edid, int cap, int *nblocks_out) {
     static const uint8_t magic[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
     bb_reg = 0xC5010u + (uint32_t)gpio_pin * 4u; /* PCH_DISPLAY_BASE + GPIO */
@@ -1729,7 +1747,11 @@ static bool cold_try_hdmi(int port) {
     const int pipe = 1;
     char pname[8];
     stbsp_snprintf(pname, sizeof(pname), "%c", 'A' + port);
-    int gpio = port == 1 ? 4 : 3; /* DPB->GPIO_4, DPC->GPIO_3 */
+    int gpio = hdmi_ddc_gpio(port);
+    if (gpio < 0) {
+        kprintf(0, "[intel] порт %s: DDC-пины HDMI для этого порта не известны (ver %d)\r\n", pname, g_ver);
+        return false;
+    }
     uint8_t edid[256];
     int nblocks = 0;
     if (!hdmi_edid_read(gpio, edid, sizeof(edid), &nblocks)) {
@@ -1837,6 +1859,17 @@ static bool cold_try_tc(int tc) {
     return cold_try_dp_link(port, pipe, pll, lanes, modes, nm, tc, pname);
 }
 
+/* Порт уже задействован первым GOP-выходом (pipe A): холодно его трогать нельзя. */
+static bool port_busy_by_gop(int port) {
+    uint32_t v = mmio_read(0x60400u); /* TRANS_DDI_FUNC_CTL pipe A */
+    if (v & (1u << 31)) {
+        int p = g_ver >= 12 ? (int)((v >> 27) & 0xFu) - 1 : (int)((v >> 28) & 7u);
+        if (p == port)
+            return true;
+    }
+    return (mmio_read(0x64000u + (uint32_t)port * 0x100u) & (1u << 31)) != 0; /* DDI_BUF_CTL ENABLE */
+}
+
 /* Поднять второй выход: combo DP/HDMI на транскодере B, затем USB-C TC. */
 static bool cold_second_output(void) {
     for (int port = 1; port <= 2; port++) {
@@ -1846,16 +1879,30 @@ static bool cold_second_output(void) {
         if (cold_try_hdmi(port))
             return true;
     }
+    /* Порт A: на ряде ноутов это внешний HDMI (ASUS TUF F17 и т.п.), а не eDP.
+       Пробуем только если порт не занят первым GOP-выходом. */
+    if (port_busy_by_gop(0)) {
+        kprintf(0, "[intel] порт A задействован первым GOP-выходом - холодная проба пропущена\r\n");
+    } else {
+        wells_on(0);
+        if (cold_try_dp(0))
+            return true;
+        if (cold_try_hdmi(0))
+            return true;
+    }
     if (g_ver >= 11) {
         for (int tc = 0; tc < 4; tc++)
             if (cold_try_tc(tc))
                 return true;
     }
     /* диагностика для лога, если так и не поднялось */
-    if (hdmi_edid_probe(4)) /* DPB -> GPIO_4 */
-        kprintf(0, "[intel] порт B: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n");
-    if (hdmi_edid_probe(3)) /* DPC -> GPIO_3 */
-        kprintf(0, "[intel] порт C: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n");
+    for (int port = 0; port <= 2; port++) {
+        int gpio = hdmi_ddc_gpio(port);
+        if (gpio < 0 || (port == 0 && port_busy_by_gop(0)))
+            continue;
+        if (hdmi_edid_probe(gpio))
+            kprintf(0, "[intel] порт %c: HDMI-монитор виден (EDID по GPIO есть), поднять не удалось\r\n", 'A' + port);
+    }
     return false;
 }
 
