@@ -461,6 +461,39 @@ static int is_usb_speed_ss(usb_speed speed) {
     return speed >= SUPER_SPEED;
 }
 
+/* из libpayload usb.c: bInterval дескриптора -> INTVAL контекста xHCI */
+static int usb_decode_interval(usb_speed speed, endpoint_type type,
+                               unsigned char bInterval) {
+    if (!bInterval) return 0;
+#define UD_LOG2(a) ((sizeof(unsigned) << 3) - __builtin_clz(a) - 1)
+    switch (speed) {
+        case LOW_SPEED:
+            switch (type) {
+                case ISOCHRONOUS: case INTERRUPT: return UD_LOG2(bInterval) + 3;
+                default: return 0;
+            }
+        case FULL_SPEED:
+            switch (type) {
+                case ISOCHRONOUS: return (bInterval - 1) + 3;
+                case INTERRUPT: return UD_LOG2(bInterval) + 3;
+                default: return 0;
+            }
+        case HIGH_SPEED:
+            switch (type) {
+                case ISOCHRONOUS: case INTERRUPT: return bInterval - 1;
+                default: return UD_LOG2(bInterval);
+            }
+        case SUPER_SPEED:
+        case SUPER_SPEED_PLUS:
+            switch (type) {
+                case ISOCHRONOUS: case INTERRUPT: return bInterval - 1;
+                default: return 0;
+            }
+        default: return 0;
+    }
+#undef UD_LOG2
+}
+
 static uint64_t ud_now_ns(void) { return sched_get_time_ns(); }
 
 void xhci_rh_init(usbdev_t *dev);
@@ -3007,16 +3040,11 @@ static usb_speed ud_hub_speed_hint(usbdev_t *hub, int port) {
     uint16_t st, ch;
     if (ud_hub_port_status(hub, port, &st, &ch) != 0) return UNKNOWN_SPEED;
     if (!(st & 0x0001)) return UNKNOWN_SPEED;
-    int v = (st >> 9) & 3;
-    if (is_usb_speed_ss(hub->speed)) {
-        return v >= 3 ? SUPER_SPEED_PLUS : SUPER_SPEED;
-    }
-    switch (v) {
-        case 1: return LOW_SPEED;
-        case 2: return HIGH_SPEED;
-        case 3: return HIGH_SPEED;
-        default: return FULL_SPEED;
-    }
+    if (is_usb_speed_ss(hub->speed))
+        return hub->speed;   /* SS-хаб: только устройства его скорости (usbhub.c) */
+    int v = (st >> 9) & 3;   /* 0=FS 1=LS 2=HS 3=invalid */
+    if (v == 3) return UNKNOWN_SPEED;
+    return (usb_speed)v;
 }
 
 /* --- унифицированные операции с формами портов --- */
@@ -3055,6 +3083,7 @@ static void ud_port_power(ud_hub_t *h, int port) {
 
 static int ud_parse_config(usbdev_t *dev, u8 *cfg, int len,
                            ud_iface_t *ifaces, int max_ifaces) {
+    dev->num_endp = 1;   /* endpoints[0] (EP0) уже заполнен xhci_set_address */
     int niface = 0;
     ud_iface_t *cur = NULL;
     int off = 0;
@@ -3084,12 +3113,12 @@ static int ud_parse_config(usbdev_t *dev, u8 *cfg, int len,
                 endpoint_t *ep = &dev->endpoints[dev->num_endp++];
                 memset(ep, 0, sizeof(*ep));
                 ep->dev = dev;
-                ep->endpoint = addr & 0x0F;
+                ep->endpoint = addr;   /* полный байт, как в libpayload usb.c */
                 ep->direction = (addr & 0x80) ? IN : OUT;
                 ep->type = (endpoint_type)(attr & 3);
-                ep->maxpacketsize = mps & 0x7FF;
+                ep->maxpacketsize = mps;   /* полный wMaxPacketSize, как в usb.c */
                 if (ep->maxpacketsize == 0) ep->maxpacketsize = 8;
-                ep->interval = cfg[off + 6];
+                ep->interval = usb_decode_interval(dev->speed, ep->type, cfg[off + 6]);
                 ep->toggle = 0;
             }
         } else if (dtype == 0x21 && dlen >= 9) { /* HID descriptor */
@@ -3118,7 +3147,11 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
 
     ud_port_power(hub, port);
     sched_sleep_ms(10);
+    /* debounce (generic_hub.c): устройство должно быть стабильно подключено */
+    sched_sleep_ms(100);
+    if (ud_port_connected(hub, port) != 1) return NULL;
     ud_port_reset(hub, port);
+    sched_sleep_ms(10);   /* reset recovery (usb20 7.1.7.5) */
 
     /* дать устройству подняться и перечитать подсказку скорости */
     usb_speed hints[6];
@@ -3164,6 +3197,11 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
         dev->descriptor = (device_descriptor_t *)malloc(18);
         if (!dev->descriptor) { ud_destroy_dev(dev); return NULL; }
         memcpy(dev->descriptor, dbuf, 18);
+        if (dev->descriptor->bNumConfigurations == 0) {
+            kprintf(0, "[xhci] слот %d: нет конфигураций\r\n", dev->address);
+            ud_destroy_dev(dev);
+            continue;
+        }
 
         /* конфигурация */
         u8 cfg9[9];
@@ -3172,6 +3210,7 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
                            DT_CFG, 0, cfg9, 9);
         if (n < 9 || cfg9[1] != DT_CFG) { ud_destroy_dev(dev); continue; }
         int total = cfg9[2] | (cfg9[3] << 8);
+        mdelay(1);   /* workaround из libpayload: часть устройств не готова сразу */
         if (total < 9 || total > 16384) total = 255;
         u8 *cfg = (u8 *)malloc((size_t)total);
         if (!cfg) { ud_destroy_dev(dev); return NULL; }
@@ -3184,17 +3223,8 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
         ud_iface_t ifaces[8];
         int niface = ud_parse_config(dev, cfg, n, ifaces, 8);
 
-        int r = ud_ctrl(dev,
-                        gen_bmRequestType(host_to_device, standard_type, dev_recp),
-                        SET_CONFIGURATION,
-                        dev->configuration->bConfigurationValue, 0, 0, NULL);
-        if (r < 0) {
-            kprintf(0, "[xhci] слот %d: SET_CONFIGURATION не прошёл\r\n", dev->address);
-            ud_destroy_dev(dev);
-            continue;
-        }
-
-        r = controller->finish_device_config(dev);
+        /* как в libpayload usb.c: сначала Configure Endpoint, потом SET_CONFIGURATION */
+        int r = controller->finish_device_config(dev);
         if (r != 0) {
             kprintf(0, "[xhci] слот %d: finish_device_config не прошёл (%d)\r\n",
                     dev->address, r);
@@ -3202,7 +3232,32 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
             continue;
         }
 
+        r = ud_ctrl(dev,
+                    gen_bmRequestType(host_to_device, standard_type, dev_recp),
+                    SET_CONFIGURATION,
+                    dev->configuration->bConfigurationValue, 0, 0, NULL);
+        if (r < 0) {
+            kprintf(0, "[xhci] слот %d: SET_CONFIGURATION не прошёл (cc=%d)\r\n",
+                    dev->address, -r);
+            ud_destroy_dev(dev);
+            continue;
+        }
+
         ud_klog_dev(dev);
+
+        if (dev->descriptor->bDeviceClass == 0x09 && is_usb_speed_ss(dev->speed)) {
+            /* SET_HUB_DEPTH (usbhub.c): глубина = число хабов над этим */
+            int depth = 0;
+            usbdev_t *par = dev;
+            while (par->hub > 0) {
+                par = controller->devices[par->hub];
+                if (!par) break;
+                ++depth;
+            }
+            ud_ctrl(dev,
+                    gen_bmRequestType(host_to_device, class_type, dev_recp),
+                    0x0C /* SET_HUB_DEPTH */, (u16)depth, 0, 0, NULL);
+        }
 
         if (dev->descriptor->bDeviceClass == 0x09 && hub->depth < 5) {
             int np = ud_read_hub_nports(dev);
