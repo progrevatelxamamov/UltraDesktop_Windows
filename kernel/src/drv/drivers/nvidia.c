@@ -480,7 +480,10 @@ void nvidia_gsp_register_drm_display(const struct nvidia_card *card,
     if (!card || !card->drm || !display || display->problem)
         return;
     struct drm_device *dev = card->drm;
-    if (dev->connector_count > 0)
+    /* Один коннектор - ещё заглушка NV0 из nvidia_start: разрешаем
+       регистрацию настоящих выходов (первый займёт её слот). Повторные
+       вызовы после регистрации отсекаем. */
+    if (dev->connector_count > 1)
         return;
     int dp_n = 0, hdmi_n = 0, other_n = 0;
     for (int i = 0; i < display->count; ++i) {
@@ -504,9 +507,20 @@ void nvidia_gsp_register_drm_display(const struct nvidia_card *card,
         name[k++] = '-';
         name[k++] = (char)('0' + num);
         name[k] = 0;
-        int conn = drm_add_connector(dev, name, o->connected);
-        if (conn < 0)
-            continue;
+        int conn;
+        if (i == 0 && dev->connector_count == 1) {
+            /* Слот заглушки NV0: переиспользуем под первый выход GSP. */
+            conn = 0;
+            struct drm_connector_info *c = &dev->connectors[0];
+            memset(c, 0, sizeof(*c));
+            strncpy(c->name, name, sizeof(c->name) - 1);
+            c->connected = o->connected;
+            c->preferred_mode = -1;
+        } else {
+            conn = drm_add_connector(dev, name, o->connected);
+            if (conn < 0)
+                continue;
+        }
         dev->connectors[conn].crtc_mask = (o->head == 0) ? 1u : 2u;
         if (o->timing.valid) {
             struct drm_mode_info mode;
@@ -695,8 +709,10 @@ void nvidia_gsp_autoboot_thread(void *arg)
         struct nvidia_second_screen second =
             nvidia_gsp_second_screen(card, nvidia_klog_line);
         if (second.ok)
-            klog_loginfo("[nvidia] второй монитор %ux%u\n\r", second.width,
-                         second.height);
+            klog_loginfo(second.cold
+                             ? "[nvidia] внешний монитор %ux%u (холодная головка 0)\n\r"
+                             : "[nvidia] второй монитор %ux%u\n\r",
+                         second.width, second.height);
         else if (second.problem)
             klog_loginfo("[nvidia] второй монитор: %s\n\r", second.problem);
         /* CardBlit: проверяем CE-копировщик и разрешаем им презент WM.

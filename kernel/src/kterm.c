@@ -699,8 +699,11 @@ static void gpu_second(struct nvidia_card *card)
     }
     struct nvidia_second_screen s = nvidia_gsp_second_screen(card, gpu_log_line);
     if (s.ok) {
-        gpu_log_line("итог: второй монитор включён");
-        all_displays_kprint("  второй экран %ux%u\n\r", s.width, s.height);
+        gpu_log_line(s.cold ? "итог: внешний монитор включён (холодная головка 0)"
+                            : "итог: второй монитор включён");
+        all_displays_kprint(s.cold ? "  внешний экран %ux%u\n\r"
+                                   : "  второй экран %ux%u\n\r",
+                            s.width, s.height);
     } else {
         gpu_log_line("итог: второй монитор не включился");
         if (s.problem)

@@ -472,6 +472,7 @@ struct nvidia_second_screen {
     const char *problem;
     uint32_t width;
     uint32_t height;
+    bool cold; /* головка 0 была тёмной: внешний выход зажжён на ней */
 };
 
 #define NVIDIA_FIFO_ENGINE_DATA 16
@@ -576,6 +577,9 @@ void nvidia_disp_cursor_image(int head, const uint32_t *pixels);
 void nvidia_disp_cursor_point(int head, int x, int y);
 int nvidia_disp_head_milli_hz(const struct nvidia_card *card, int head);
 bool nvidia_disp_lit(void);
+/* Холодный запуск: головка 0 была тёмной, внешний выход зажжён на ней;
+   панель при этом несёт другая карта (Intel/GOP) и не вытесняется. */
+bool nvidia_disp_cold(void);
 /* Второй экран (головка 1) для CardBlit: VRAM-окно, размер растра; ноль,
    если второй экран не зажёгся. */
 volatile uint8_t *nvidia_second_fb(uint32_t *w_out, uint32_t *h_out);
