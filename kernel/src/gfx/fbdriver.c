@@ -21,6 +21,7 @@
 #include <drv/nvidia.h>
 #include <drv/intel.h>
 #include <mm/pmm.h>
+#include <stb.h>
 
 extern struct limine_framebuffer *boot_framebuffer(void);
 
@@ -33,6 +34,7 @@ typedef struct {
     int xoff;  /* левый край в виртуальном рабочем столе */
     bool ea;   /* NVIDIA VRAM: доступен CardBlit (CE) */
     bool bgra; /* кадр в XRGB8888/BGRA: быстрый путь без конверсии каналов */
+    bool swaprb; /* кадр BGRx8888: present меняет R и B местами */
 } ud_output_t;
 
 static ud_output_t g_out[UD_MAX_OUTPUTS];
@@ -147,6 +149,12 @@ static void present_output(const ud_output_t *o, const ud_surface *back,
         if (o->ea || o->bgra || g_fast_bgra) {
             for (x = 0; x < w; x++)
                 dst[x] = src_row[x] | 0xFF000000u;
+        } else if (o->swaprb) {
+            for (x = 0; x < w; x++) {
+                uint32_t p = src_row[x];
+                dst[x] = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) |
+                         ((p >> 16) & 0xFFu) | 0xFF000000u;
+            }
         } else {
             for (x = 0; x < w; x++) {
                 uint32_t p = src_row[x];
@@ -211,7 +219,8 @@ static int probe_outputs(void)
             g_out[0].pitch = (int)ip1;
             g_out[0].xoff = 0;
             g_out[0].ea = false;
-            g_out[0].bgra = true;   /* драйвер гарантирует XRGB8888 */
+            g_out[0].swaprb = intel_fb_swaprb(0);
+            g_out[0].bgra = !g_out[0].swaprb; /* XRGB - напрямую, BGRx - обмен R/B */
             g_out_count = 1;
             if (isecond && iw2 && ih2) {
                 g_out[1].mem = isecond;
@@ -220,9 +229,13 @@ static int probe_outputs(void)
                 g_out[1].pitch = (int)ip2;
                 g_out[1].xoff = (int)iw1;
                 g_out[1].ea = false;
-                g_out[1].bgra = true;
+                g_out[1].swaprb = intel_fb_swaprb(1);
+                g_out[1].bgra = !g_out[1].swaprb;
                 g_out_count = 2;
             }
+            kprintf(0, "[gfx] выходы Intel iGPU: %d (%ux%u %s%s)\r\n",
+                    g_out_count, iw1, ih1, intel_fb_swaprb(0) ? "BGRx" : "XRGB",
+                    g_out_count > 1 ? (intel_fb_swaprb(1) ? " + BGRx" : " + XRGB") : "");
             return 0;
         }
     }
@@ -263,8 +276,11 @@ int udgfx_init_from_bootfb(void)
     load_font();
     if (probe_outputs() != 0)
         return -1;
-    if (g_out_count == 2 && init_wm_for_outputs(2) == 0)
-        return 0;
+    if (g_out_count == 2) {
+        if (init_wm_for_outputs(2) == 0)
+            return 0;
+        kprintf(0, "[gfx] WM на два выхода не поднялся - второй экран отключён\r\n");
+    }
     if (init_wm_for_outputs(1) == 0) {
         g_out_count = 1; /* объединённый буфер не влез - один экран */
         return 0;

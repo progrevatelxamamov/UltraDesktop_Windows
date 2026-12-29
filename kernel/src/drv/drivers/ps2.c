@@ -59,6 +59,23 @@ static inline void ps2_spin_unlock(ps2_spinlock_t *l, uint64_t rflags) {
     __asm__ volatile("push %0; popfq" :: "r"(rflags) : "memory");
 }
 
+/* Неблокирующее взятие лока. Нужно для set_leds: broadcast вызывается из
+   inout_push_event, в т.ч. из ps2_irq_handler, который УЖЕ держит s_ps2_lock.
+   Повторное взятие того же спинлока тем же контекстом = вечный спин с cli. */
+static inline bool ps2_spin_try_lock(ps2_spinlock_t *l, uint64_t *rflags) {
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(*rflags) :: "memory");
+    if (__atomic_test_and_set(&l->lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("push %0; popfq" :: "r"(*rflags) : "memory");
+        return false;
+    }
+    return true;
+}
+
+/* Отложенная установка LED: если лок занят (мы в IRQ-обработчике),
+   запоминаем байт и отправим в хвосте обработчика после unlock. */
+static volatile uint8_t s_kbd_led_pending;
+static volatile bool s_kbd_leds_deferred;
+
 static inline uint8_t inb(uint16_t port) {
     uint8_t ret;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
@@ -252,6 +269,8 @@ static void ps2_mouse_handle_byte(uint8_t byte) {
 /*              ЕДИНЫЙ ДЕМУЛЬТИПЛЕКСОР ПРЕРЫВАНИЙ (IRQ 1 / IRQ 12)           */
 /* ========================================================================= */
 
+static void ps2_flush_deferred_leds(void);
+
 void ps2_irq_handler(void) {
     uint64_t flags;
     ps2_spin_lock(&s_ps2_lock, &flags);
@@ -279,6 +298,10 @@ void ps2_irq_handler(void) {
     }
 
     ps2_spin_unlock(&s_ps2_lock, flags);
+
+    /* LED могли запросить изнутри обработчика (CapsLock по PS/2) - теперь
+       лок свободен, можно отправить отложенную команду клавиатуре. */
+    ps2_flush_deferred_leds();
 }
 
 /* ========================================================================= */
@@ -301,19 +324,37 @@ static bool ps2_send_to_mouse(uint8_t val) {
     return (inb(PS2_DATA_PORT) == PS2_RESP_ACK);
 }
 
-void ps2_kbd_set_leds(bool num, bool caps, bool scroll) {
-    uint64_t flags;
-    ps2_spin_lock(&s_ps2_lock, &flags);
+static void ps2_kbd_send_leds_locked(uint8_t led_byte) {
+    if (ps2_send_to_kbd(0xED)) {
+        ps2_send_to_kbd(led_byte);
+    }
+}
 
+void ps2_kbd_set_leds(bool num, bool caps, bool scroll) {
     uint8_t led_byte = 0;
     if (scroll) led_byte |= (1 << 0);
     if (num)    led_byte |= (1 << 1);
     if (caps)   led_byte |= (1 << 2);
 
-    if (ps2_send_to_kbd(0xED)) {
-        ps2_send_to_kbd(led_byte);
+    uint64_t flags;
+    if (!ps2_spin_try_lock(&s_ps2_lock, &flags)) {
+        /* Лок держит ps2_irq_handler (broadcast из push_event). Не спиннимся:
+           отложим отправку до хвоста IRQ-обработчика. */
+        s_kbd_led_pending = led_byte;
+        s_kbd_leds_deferred = true;
+        return;
     }
+    s_kbd_leds_deferred = false;
+    ps2_kbd_send_leds_locked(led_byte);
+    ps2_spin_unlock(&s_ps2_lock, flags);
+}
 
+static void ps2_flush_deferred_leds(void) {
+    if (!s_kbd_leds_deferred) return;
+    uint64_t flags;
+    if (!ps2_spin_try_lock(&s_ps2_lock, &flags)) return; /* следующий IRQ повторит */
+    s_kbd_leds_deferred = false;
+    ps2_kbd_send_leds_locked(s_kbd_led_pending);
     ps2_spin_unlock(&s_ps2_lock, flags);
 }
 

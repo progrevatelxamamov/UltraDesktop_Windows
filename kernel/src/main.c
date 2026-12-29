@@ -96,6 +96,7 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
 };
 
 struct limine_framebuffer *boot_framebuffer_n(int n);
+int boot_framebuffer_count(void);
 
 struct limine_framebuffer *boot_framebuffer(void) {
     return boot_framebuffer_n(0);
@@ -108,6 +109,12 @@ struct limine_framebuffer *boot_framebuffer_n(int n) {
         n < 0 || (uint64_t)n >= framebuffer_request.response->framebuffer_count)
         return NULL;
     return framebuffer_request.response->framebuffers[n];
+}
+
+int boot_framebuffer_count(void) {
+    if (framebuffer_request.response == NULL)
+        return 0;
+    return (int)framebuffer_request.response->framebuffer_count;
 }
 
 // Finally, define the start and end markers for the Limine requests.
