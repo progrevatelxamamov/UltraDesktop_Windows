@@ -2,10 +2,11 @@
  * OSL-реализации для оригинального libpayload USB-стека:
  * DMA (<4 ГиБ через pmm + реестр), TSC-udelay, сон только в потоке-владельце,
  * virt<->phys через HHDM offset (+ реестр MMIO-окон для BAR контроллера),
- * log-only fatal (поток-владелец паркуется - вся шина мёртва).
+ * fatal = синий экран смерти (в coreboot fatal терминален).
  * Подключение заголовков - kernel/include/libpayload.h.
  */
 #include <libpayload.h>
+#include <services/bsod.h>
 #include <pci.h>
 #undef free /* дальше нужен настоящий kernel free */
 
@@ -212,10 +213,8 @@ int vprintf(const char *fmt, va_list ap)
 
 void fatal(const char *msg)
 {
-	/* В потоковой ОС парковаться нельзя: поток-владелец отвечает за всю
-	   шину, его смерть = смерть USB. Только лог - вызывающий код
-	   продолжит с кодом ошибки. */
 	kprintf(0, "[xhci] FATAL: %s", msg ? msg : "(null)");
+	bsod_panic("libpayload fatal error", msg ? msg : "(null)");
 }
 
 void halt(void)
