@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Read (and if necessary repair) the GUIDs of a single-partition GPT image.
+"""Read (and if necessary repair) the ESP GUIDs of a GPT disk image.
+
+Partition 1 is the ESP whose GUIDs limine.conf / the kernel root
+resolution need; other entries (e.g. the EF02 BIOS boot partition)
+are left alone apart from the entries CRC recomputation.
 
 Prints DISK_GUID=... and PART_GUID=... lines for shell `eval`.
-Some sgdisk builds fail to generate random GUIDs and leave all-zero
-GUIDs in the GPT; limine.conf would then get the unset placeholders
-and the kernel could not find the root by GUID. If a GUID is zero,
+A GUID can still be all-zero inside a syntactically valid GPT (broken
+sgdisk builds, or a table written by other means); limine.conf would
+then get the unset placeholders and the kernel could not find the root
+by GUID. A missing GPT header is an error, not something to paper over.
+If a GUID is zero,
 a fresh one is generated and written back with corrected GPT CRCs
 (header CRC32 and partition-array CRC32), so the image stays valid.
 
