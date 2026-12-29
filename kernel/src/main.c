@@ -574,6 +574,8 @@ void kmain(void) {
     klog_loginfo("RTC successfully started!\n\r");
 
     klog_loginfo("Drivers init starting...\n\r");
+    drm_init(); /* ДО drvm_init: пробы регистрируют DRM-устройства (intel/nvidia),
+                   поздний drm_init занулял реестр и терял их все */
     drvm_init();
     klog_loginfo("Drivers init successfully started!\n\r");
 
@@ -586,7 +588,6 @@ void kmain(void) {
     vfs_init();
     klog_loginfo("VFS successfully started!\n\r");
 
-    drm_init();
     drm_register_simplefb();
 
     klog_loginfo("System is booted!\n\r");

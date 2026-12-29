@@ -14,7 +14,11 @@
 // (TRANS_HTOTAL/HSYNC/VTOTAL/VBLANK/VSYNC), включает PIPECONF и primary
 // plane - то есть теперь именно мы включаем конвейер, а не прошивка
 // (раньше ensure_plane честно писал "нужен modeset"). PLL и линк
-// (DP/eDP training, GMBUS/EDID) по-прежнему от прошивки: кадр скан-аута -
+// Тайминги транскодера, уже запрограммированные прошивкой под этот же
+    //   размер кадра, set_mode не перетирает синтезом (PLL/линк прошивочные -
+    //   самодельные тайминги разойдутся с ними по частоте): синтезированные
+    //   тайминги пишутся, только если в TRANS_* нет правдоподобных значений.
+    // (DP/eDP training, GMBUS/EDID) по-прежнему от прошивки: кадр скан-аута -
 // GOP-буфер, поэтому режим обязан совпадать с ним по размеру, иначе
 // set_mode отказывается. Если прошивка завела один экран, второй не
 // появится, пока прошивка его не включит (два монитора до загрузки).
@@ -59,6 +63,7 @@ static bool g_gen8plus;
 static bool g_probed;
 static struct limine_framebuffer *g_fb[2];
 static int g_nfb;
+static struct drm_device *g_drm;
 static bool g_fb_swaprb[2];
 
 static inline uint32_t mmio_read(uint64_t off) {
@@ -117,19 +122,22 @@ static void ensure_plane(int pipe, const struct limine_framebuffer *fb) {
     kprintf(0, "[intel] pipe %c: PIPECONF=%08x PLANE_CTL=%08x SURF=%08x STRIDE=%u\r\n",
             'A' + pipe, pipeconf, ctl, surf, stride);
     if (!(pipeconf & PIPECONF_ENABLE))
-        kprintf(0, "[intel] pipe %c: конвейер выключен - нужен modeset, plane один экран не зажжёт\r\n",
+        kprintf(0, "[intel] pipe %c: PIPECONF выключен прошивкой - plane один не зажжёт, включит modeset в start\r\n",
                 'A' + pipe);
     if ((ctl & PLANE_CTL_ENABLE) && surf == (uint32_t)want) return;
     if (stride == 0)
         mmio_write(PLANE_STRIDE(pipe), (uint32_t)(fb->pitch / 64));
     mmio_write(PLANE_SURF(pipe), (uint32_t)want);
     mmio_write(PLANE_CTL(pipe), ctl | PLANE_CTL_ENABLE);
-    kprintf(0, "[intel] pipe %c: plane включён на GOP-кадр %ux%u\r\n",
-            'A' + pipe, (unsigned)fb->width, (unsigned)fb->height);
+    kprintf(0, "[intel] pipe %c: plane включён на GOP-кадр %ux%u (PLANE_CTL=%08x)\r\n",
+            'A' + pipe, (unsigned)fb->width, (unsigned)fb->height,
+            mmio_read(PLANE_CTL(pipe)));
 }
 
 static int intel_probe(device_t *dev) {
     if (dev->vendor_id != 0x8086) return -1;
+    if (g_probed && g_devid == dev->product_id)
+        return 0; /* уже пробовались: не ремапить MMIO и не повторять логи */
     uint32_t cmd = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x04);
     pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04,
                     cmd | (1u << 1) | (1u << 2)); /* MEM + MASTER */
@@ -182,6 +190,8 @@ static int intel_probe(device_t *dev) {
             g_devid, g_gen8plus ? "Gen8+" : "GOP-only", g_nfb,
             (unsigned)g_fb[0]->width, (unsigned)g_fb[0]->height,
             g_fb_swaprb[0] ? "BGRx" : "XRGB8888");
+    if (g_nfb < 2)
+        kprintf(0, "[intel] прошивка отдала только один GOP-кадр: второй монитор без обучения линков (DP/eDP training) не зажжётся\r\n");
     return 0;
 }
 
@@ -233,11 +243,50 @@ static int intel_drm_set_mode(struct drm_device *dev, int crtc,
         return -EINVAL;
     }
     uint32_t oldconf = mmio_read(PIPECONF(crtc));
-    mmio_write(TRANS_HTOTAL(crtc), ((m.htotal - 1) << 16) | (m.hdisplay - 1));
-    mmio_write(TRANS_HSYNC(crtc), ((m.hsync_end - 1) << 16) | (m.hsync_start - 1));
-    mmio_write(TRANS_VTOTAL(crtc), ((m.vtotal - 1) << 16) | (m.vdisplay - 1));
-    mmio_write(TRANS_VBLANK(crtc), ((m.vtotal - 1) << 16) | (m.vsync_start - 1));
-    mmio_write(TRANS_VSYNC(crtc), ((m.vsync_end - 1) << 16) | (m.vsync_start - 1));
+    /* Если прошивка уже запрограммировала в TRANS_* тайминги под этот же
+       размер кадра - не перетираем их синтезом: PLL/линк прошивочные, и
+       самодельный htotal/vtotal разойдётся с ними по пиксельной частоте.
+       Включаем только PIPECONF+plane (ниже). Синтез - только когда в
+       регистрах нет правдоподобных значений (труба была мертва). */
+    uint32_t cht = mmio_read(TRANS_HTOTAL(crtc));
+    uint32_t chs = mmio_read(TRANS_HSYNC(crtc));
+    uint32_t cvt = mmio_read(TRANS_VTOTAL(crtc));
+    uint32_t cvb = mmio_read(TRANS_VBLANK(crtc));
+    uint32_t cvs = mmio_read(TRANS_VSYNC(crtc));
+    uint32_t cur_hdisplay = (cht & 0xFFFFu) + 1;
+    uint32_t cur_htotal = (cht >> 16) + 1;
+    uint32_t cur_hsync_start = (chs & 0xFFFFu) + 1;
+    uint32_t cur_hsync_end = (chs >> 16) + 1;
+    uint32_t cur_vdisplay = (cvt & 0xFFFFu) + 1;
+    uint32_t cur_vtotal = (cvt >> 16) + 1;
+    uint32_t cur_vblank_start = (cvb & 0xFFFFu) + 1;
+    uint32_t cur_vblank_end = (cvb >> 16) + 1;
+    uint32_t cur_vsync_start = (cvs & 0xFFFFu) + 1;
+    uint32_t cur_vsync_end = (cvs >> 16) + 1;
+    bool cur_ok = cur_hdisplay == m.width && cur_vdisplay == m.height &&
+                  cur_htotal > m.width && cur_vtotal > m.height &&
+                  cur_hsync_start >= m.width && cur_hsync_end >= cur_hsync_start &&
+                  cur_hsync_end < cur_htotal &&
+                  cur_vsync_start >= m.height && cur_vsync_end >= cur_vsync_start &&
+                  cur_vsync_end < cur_vtotal &&
+                  cur_vblank_start >= m.height && cur_vblank_end >= cur_vblank_start &&
+                  cur_vblank_end <= cur_vtotal;
+    if (cur_ok) {
+        m.htotal = cur_htotal;
+        m.vtotal = cur_vtotal;
+        m.hsync_start = cur_hsync_start;
+        m.hsync_end = cur_hsync_end;
+        m.vsync_start = cur_vsync_start;
+        m.vsync_end = cur_vsync_end;
+        kprintf(0, "[intel] modeset pipe %c: тайминги прошивки сохранены (ht=%u vt=%u)\r\n",
+                'A' + crtc, m.htotal, m.vtotal);
+    } else {
+        mmio_write(TRANS_HTOTAL(crtc), ((m.htotal - 1) << 16) | (m.hdisplay - 1));
+        mmio_write(TRANS_HSYNC(crtc), ((m.hsync_end - 1) << 16) | (m.hsync_start - 1));
+        mmio_write(TRANS_VTOTAL(crtc), ((m.vtotal - 1) << 16) | (m.vdisplay - 1));
+        mmio_write(TRANS_VBLANK(crtc), ((m.vtotal - 1) << 16) | (m.vsync_start - 1));
+        mmio_write(TRANS_VSYNC(crtc), ((m.vsync_end - 1) << 16) | (m.vsync_start - 1));
+    }
     mmio_write(PIPECONF(crtc), oldconf | PIPECONF_ENABLE);
     mmio_write(PLANE_STRIDE(crtc), (uint32_t)(fb->pitch / 64));
     mmio_write(PLANE_SURF(crtc), (uint32_t)(uintptr_t)fb->address);
@@ -259,7 +308,10 @@ static int intel_start(device_t *dev) {
     (void)dev;
     if (!g_probed)
         return -1;
+    if (g_drm)
+        return 0; /* повторный start: DRM-устройство уже зарегистрировано */
     struct drm_device *drm = drm_register_device("intel", &g_intel_drm_ops);
+    g_drm = drm;
     if (drm) {
         for (int i = 0; i < g_nfb; i++) {
             const struct limine_framebuffer *fb = g_fb[i];
@@ -294,8 +346,17 @@ static int intel_start(device_t *dev) {
                     crtc >= 0 ? (1u << crtc) : 1u;
                 drm_add_mode(drm, conn, &mode);
             }
-            if (crtc >= 0 && dfb)
+            if (crtc >= 0 && dfb) {
                 drm_set_crtc(drm, crtc, dfb->id);
+                /* drm_set_crtc только записывает состояние в DRM - аппаратный
+                   modeset (тайминги транскодера, PIPECONF, plane) делает
+                   ops->set_mode, и без этого вызова прошивочно-выключенная
+                   труба оставалась выключенной ("нужен modeset" в ensure_plane). */
+                int src = intel_drm_set_mode(drm, crtc, &mode);
+                if (src != 0)
+                    kprintf(0, "[intel] modeset pipe %c не применился: %d (остаётся GOP-состояние прошивки)\r\n",
+                            'A' + i, src);
+            }
         }
         kprintf(0, "[intel] DRM: устройство %d, выходов %d (modeset Gen8+)\r\n",
                 drm->index, g_nfb);
@@ -303,11 +364,24 @@ static int intel_start(device_t *dev) {
     return 0;
 }
 
+static void intel_remove(device_t *dev) {
+    (void)dev;
+    if (g_drm) {
+        drm_unregister_device(g_drm);
+        g_drm = NULL;
+    }
+    g_mmio = NULL; /* HHDM-мэппинг не снимаем: он общий для диапазона */
+    g_nfb = 0;
+    g_probed = false;
+    g_devid = 0;
+    g_gen8plus = false;
+}
+
 static const struct driver_ops g_intel_ops = {
     .probe = intel_probe,
     .start = intel_start,
     .stop = NULL,
-    .remove = NULL,
+    .remove = intel_remove,
 };
 
 static driver_t g_intel_driver = {

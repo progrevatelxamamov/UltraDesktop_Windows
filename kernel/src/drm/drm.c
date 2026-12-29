@@ -13,8 +13,13 @@ static struct drm_device *g_devices;
 static int g_device_count;
 static int g_next_index;
 
+static bool g_initialized;
+
 void drm_init(void)
 {
+    if (g_initialized)
+        return; /* повторный вызов не должен терять зарегистрированные устройства */
+    g_initialized = true;
     g_devices = NULL;
     g_device_count = 0;
     g_next_index = 0;
@@ -36,6 +41,31 @@ struct drm_device *drm_register_device(const char *name,
     g_device_count++;
     klog_loginfo("[drm] registered device %d: %s\n\r", dev->index, dev->name);
     return dev;
+}
+
+void drm_unregister_device(struct drm_device *dev)
+{
+    if (!dev)
+        return;
+    struct drm_device **pp = &g_devices;
+    while (*pp && *pp != dev)
+        pp = &(*pp)->next;
+    if (*pp == dev) {
+        *pp = dev->next;
+        if (g_device_count > 0)
+            g_device_count--;
+    }
+    struct drm_fb *fb = dev->fbs;
+    while (fb) {
+        struct drm_fb *next = fb->next;
+        if (!fb->device_backed && fb->phys) {
+            uint64_t pages = (fb->size + PAGE_SIZE - 1) / PAGE_SIZE;
+            pmm_free((void *)(uintptr_t)fb->phys, (size_t)pages);
+        }
+        free(fb);
+        fb = next;
+    }
+    free(dev);
 }
 
 struct drm_device *drm_get_device(int index)
