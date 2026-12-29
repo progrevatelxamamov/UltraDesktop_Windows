@@ -25,9 +25,16 @@ override HDD_HEADS := 64
 override HDD_SECTORS_PER_TRACK := 32
 override HDD_CYLINDER_SECTORS := $(shell echo $$(( $(HDD_HEADS) * $(HDD_SECTORS_PER_TRACK) )))
 
-# Internal HDD partition layout that should not be changed by the user. sgdisk
-# lays the partition out as GPT before converting the table to MBR, so the
-# first and last cylinders are left to the GPT structures.
+# Internal HDD partition layout that should not be changed by the user. The
+# image layout is GPT: partition 1 is the ESP, and partition 2 is an EF02
+# BIOS boot partition inside the first cylinder (LBA 34..2047), which
+# limine bios-install needs on GPT to embed its BIOS stage 2. Never add
+# sgdisk -m/--gpttombr here: that converts the table back to MBR and
+# destroys the GPT GUIDs that write_image patches into limine.conf and
+# the kernel resolves the root filesystem by. The first cylinder is
+# otherwise left to the GPT structures, and the last two to the backup GPT.
+override BIOSBOOT_PART_START := 34
+override BIOSBOOT_PART_END := $(shell echo $$(( $(HDD_CYLINDER_SECTORS) - 1 )))
 override HDD_PART_START := $(HDD_CYLINDER_SECTORS)
 override HDD_PART_SECTORS := $(shell echo $$(( ($(HDD_SIZE) - 2) * $(HDD_CYLINDER_SECTORS) )))
 override HDD_PART_END := $(shell echo $$(( $(HDD_PART_START) + $(HDD_PART_SECTORS) - 1 )))
@@ -159,7 +166,7 @@ $(IMAGE_NAME).iso: limine-binary/limine kernel
 $(IMAGE_NAME).hdd: limine-binary/limine kernel
 	rm -f $(IMAGE_NAME).hdd
 	dd if=/dev/zero bs=1024k count=0 seek=$(HDD_SIZE) of=$(IMAGE_NAME).hdd
-	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).hdd -n 1:$(HDD_PART_START):$(HDD_PART_END) -t 1:ef00 -m 1
+	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).hdd -a 1 -n 1:$(HDD_PART_START):$(HDD_PART_END) -t 1:ef00 -n 2:$(BIOSBOOT_PART_START):$(BIOSBOOT_PART_END) -t 2:ef02
 	./limine-binary/limine bios-install $(IMAGE_NAME).hdd
 	mformat -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) -T $(HDD_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
 	mmd -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
@@ -177,7 +184,7 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 $(IMAGE_NAME).img: limine-binary/limine kernel
 	rm -f $(IMAGE_NAME).img
 	dd if=/dev/zero bs=1024k count=0 seek=$(IMG_SIZE) of=$(IMAGE_NAME).img
-	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -m 1
+	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -a 1 -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -n 2:$(BIOSBOOT_PART_START):$(BIOSBOOT_PART_END) -t 2:ef02
 	./limine-binary/limine bios-install $(IMAGE_NAME).img
 	mformat -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) -T $(IMG_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
 	mmd -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
@@ -210,7 +217,7 @@ write_image: $(IMAGE_NAME).img
 	PART_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | tail -1); \
 	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
 		echo "write_image: sgdisk GUIDs missing/zero, trying python3 GPT parse (repairs zero GUIDs in the image)"; \
-		eval $$(python3 scripts/gpt_guids.py $(IMAGE_NAME).img 2>/dev/null); \
+		eval $$(python3 scripts/gpt_guids.py $(IMAGE_NAME).img); \
 	fi; \
 	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
 		echo "write_image: cannot read GPT GUIDs from $(IMAGE_NAME).img; sgdisk raw output:"; \
