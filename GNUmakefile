@@ -205,13 +205,14 @@ write_image: $(IMAGE_NAME).img
 	@test -n "$(WRITE_IMAGE_DEV)" || { echo "usage: make write_image /dev/sdX"; exit 1; }
 	@test -b "$(WRITE_IMAGE_DEV)" || { echo "$(WRITE_IMAGE_DEV): not a block device"; exit 1; }
 	@GUIDRE='[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'; \
+	ZEROGUID='00000000-0000-0000-0000-000000000000'; \
 	DISK_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk --print-guid $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | head -1); \
 	PART_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | tail -1); \
-	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ]; then \
-		echo "write_image: sgdisk GUID extraction failed, trying python3 GPT parse"; \
-		eval $$(python3 -c "import sys,uuid; d=open(sys.argv[1],'rb').read(512*34); print('DISK_GUID='+str(uuid.UUID(bytes_le=d[512+56:512+72]))); print('PART_GUID='+str(uuid.UUID(bytes_le=d[1024+16:1024+32])))" $(IMAGE_NAME).img 2>/dev/null); \
+	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
+		echo "write_image: sgdisk GUIDs missing/zero, trying python3 GPT parse (repairs zero GUIDs in the image)"; \
+		eval $$(python3 scripts/gpt_guids.py $(IMAGE_NAME).img 2>/dev/null); \
 	fi; \
-	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ]; then \
+	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
 		echo "write_image: cannot read GPT GUIDs from $(IMAGE_NAME).img; sgdisk raw output:"; \
 		PATH=$$PATH:/usr/sbin:/sbin sgdisk --print-guid $(IMAGE_NAME).img; \
 		PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img; \
