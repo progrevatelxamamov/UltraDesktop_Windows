@@ -40,10 +40,11 @@
 extern "C" {
 #endif
 
-#define FLANTERM_FB_FONT_GLYPHS 256
+/* 256 глифов CP437 + 128 глифов кириллицы U+0400..U+047F (страница 2 встроенного шрифта) */
+#define FLANTERM_FB_FONT_GLYPHS 384
 
 struct flanterm_fb_char {
-    uint8_t c;
+    uint16_t c;   /* CP437 (<256) или кириллица (256..383) */
     bool fg_default;
     bool bg_default;
     /* 1 byte implicit tail-of-first-word padding */

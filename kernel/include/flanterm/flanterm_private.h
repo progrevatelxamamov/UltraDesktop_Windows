@@ -80,7 +80,7 @@ struct flanterm_context {
     size_t scroll_top_margin;
     size_t scroll_bottom_margin;
     uint32_t esc_values[FLANTERM_MAX_ESC_VALUES];
-    uint8_t last_printed_char;
+    uint32_t last_printed_char;
     bool last_was_graphic;
     bool saved_state_bold;
     bool saved_state_bg_bold;
@@ -95,7 +95,7 @@ struct flanterm_context {
 
     size_t rows, cols;
 
-    void (*raw_putchar)(struct flanterm_context *, uint8_t c);
+    void (*raw_putchar)(struct flanterm_context *, uint32_t c);
     void (*clear)(struct flanterm_context *, bool move);
     void (*set_cursor_pos)(struct flanterm_context *, size_t x, size_t y);
     void (*get_cursor_pos)(struct flanterm_context *, size_t *x, size_t *y);

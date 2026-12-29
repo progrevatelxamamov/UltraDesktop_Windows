@@ -307,10 +307,11 @@ static inline void mdelay(unsigned ms) {
         udelay(ms * 1000u);
 }
 
+/* fatal из libpayload: в потоковой ОС не имеем права засыпать навечно -
+   только лог, вызывающий код продолжит с ошибкой возврата. */
 #define fatal(...) do { \
     kprintf(0, "[xhci] FATAL: "); \
     kprintf(0, __VA_ARGS__); \
-    for (;;) sched_sleep_ms(1000); \
 } while (0)
 
 /* --- адреса: HHDM <-> физ. (DMA-память всегда ниже 4 ГиБ) --- */
@@ -1640,7 +1641,7 @@ xhci_control(usbdev_t *const dev, const direction_t dir,
 	}
 
 	if (dir == IN && data != src)
-		memcpy(src, data, transferred);
+		memcpy(src, data, (transferred < dalen) ? transferred : dalen);
 	return transferred;
 }
 
@@ -1702,7 +1703,7 @@ xhci_bulk_timeout(endpoint_t *const ep, const int size, u8 *const src,
 	}
 
 	if (ep->direction == IN && data != src)
-		memcpy(src, data, ret);
+		memcpy(src, data, (ret < size) ? ret : size);
 	return ret;
 }
 
@@ -3439,6 +3440,7 @@ typedef struct ud_hid {
     uint8_t prev_mods;
     uint8_t prev_keys[6];
     uint8_t prev_btns;
+    int seen_report;
     struct ud_hid *next;
 } ud_hid_t;
 
@@ -3604,9 +3606,10 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface) {
 
     if (iface->sub == 1) {
         /* bootable: пробуем boot-протокол */
-        ud_ctrl(dev,
-                gen_bmRequestType(host_to_device, class_type, iface_recp),
-                0x0B /* SET_PROTOCOL */, 0, (u16)iface->num, 0, NULL);
+        int pr = ud_ctrl(dev,
+                         gen_bmRequestType(host_to_device, class_type, iface_recp),
+                         0x0B /* SET_PROTOCOL */, 0, (u16)iface->num, 0, NULL);
+        kprintf(0, "[xhci] HID слот %d: SET_PROTOCOL(boot) -> %d\r\n", dev->address, pr);
         h->boot = 1;
         h->mouse = (iface->prot == 2);
         h->report_len = h->mouse ? 5 : 8;
@@ -3619,6 +3622,8 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface) {
         int n = get_descriptor(dev,
                                gen_bmRequestType(device_to_host, class_type, iface_recp),
                                0x22, 0, rdesc, rlen);
+        kprintf(0, "[xhci] HID слот %d: report descriptor -> %d байт (запрошено %d)\r\n",
+                dev->address, n, rlen);
         if (n <= 0) {
             free(rdesc);
             /* fallback: boot-режим */
@@ -3628,11 +3633,19 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface) {
             if (ep->maxpacketsize > h->report_len) h->report_len = ep->maxpacketsize;
         } else {
             if (ud_hid_parse_report_desc(h, rdesc, n) != 0) {
+                /* парсинг не удался - пробуем boot-протокол */
+                kprintf(0, "[xhci] HID слот %d: парсинг report descriptor не удался, fallback в boot\r\n",
+                        dev->address);
                 free(rdesc);
-                free(h);
-                return;
+                h->boot = 1;
+                h->mouse = (iface->prot == 2);
+                h->report_len = h->mouse ? 3 : 8;
+                if (ep->maxpacketsize > h->report_len) h->report_len = ep->maxpacketsize;
+                goto create_queue;
             }
             free(rdesc);
+            kprintf(0, "[xhci] HID слот %d: generic, полей %d, отчёт %d байт\r\n",
+                    dev->address, h->nfields, h->report_len);
             /* мышь, если есть оси X/Y */
             for (int i = 0; i < h->nfields; ++i) {
                 ud_hid_field_t *f = &h->fields[i];
@@ -3646,6 +3659,7 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface) {
         }
     }
 
+create_queue:
     int reqsize = h->report_len;
     if (reqsize < ep->maxpacketsize) reqsize = ep->maxpacketsize;
     if (reqsize < 8) reqsize = 8;
@@ -3660,6 +3674,8 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface) {
 
     h->inout = inout_device_register(h->mouse ? INOUT_DEV_MOUSE : INOUT_DEV_KEYBOARD,
                                      h->mouse ? "USB Mouse" : "USB HID Keyboard", h);
+    kprintf(0, "[xhci] HID слот %d: inout регистрация -> %s\r\n",
+            dev->address, h->inout ? "OK" : "FAIL");
     if (h->inout) h->inout->set_leds = ud_hid_set_leds_cb;
     h->alive = 1;
     h->next = g_hids;
@@ -3820,6 +3836,10 @@ static void ud_hid_poll(ud_hid_t *h) {
     if (!h->queue || !h->inout) return;
     u8 *data;
     while ((data = h->dev->controller->poll_intr_queue(h->queue)) != NULL) {
+        if (!h->seen_report) {
+            h->seen_report = 1;
+            kprintf(0, "[xhci] HID слот %d: первый отчёт получен\r\n", h->dev->address);
+        }
         u8 buf[256];
         int len = h->report_len;
         if (len > 256) len = 256;
@@ -3911,18 +3931,26 @@ static int ud_msc_bot(ud_msc_t *m, const u8 *cdb, int cdb_len, int dir_in,
 
     int n = c->bulk(m->ep_out, 31, cbw, 1);
     if (n < 0) {
+        kprintf(0, "[xhci] MSC слот %d: CBW bulk OUT ошибка %d (cdb[0]=0x%02x)\r\n",
+                m->dev->address, n, cdb[0]);
         ud_msc_clear_halt(m, m->ep_out);
         return -1;
     }
     if (len) {
         endpoint_t *ep = dir_in ? m->ep_in : m->ep_out;
         n = c->bulk_timeout(ep, (int)len, (u8 *)data, USB_MAX_PROCESSING_TIME_US);
-        if (n < 0) ud_msc_clear_halt(m, ep);
+        if (n < 0) {
+            kprintf(0, "[xhci] MSC слот %d: data bulk ошибка %d (cdb[0]=0x%02x,len=%u)\r\n",
+                    m->dev->address, n, cdb[0], len);
+            ud_msc_clear_halt(m, ep);
+        }
     }
     u8 csw[13];
     memset(csw, 0, sizeof(csw));
     n = c->bulk(m->ep_in, 13, csw, 1);
     if (n < 13 || ud_get32le(csw + 0) != 0x53425355u) {
+        kprintf(0, "[xhci] MSC слот %d: плохой CSW (n=%d, sig=0x%08x)\r\n",
+                m->dev->address, n, ud_get32le(csw + 0));
         ud_msc_clear_halt(m, m->ep_in);
         return -1;
     }
