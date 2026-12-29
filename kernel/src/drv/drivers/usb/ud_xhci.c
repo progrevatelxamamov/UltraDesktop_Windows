@@ -166,19 +166,26 @@ void usbdisk_remove(usbdev_t *dev)
 static hci_t *g_ctrls[UD_MAX_HC];
 static int g_nctrl;
 
-static void xhci_thread(void *arg)
-{
-	(void)arg;
-	thread_t *cur = sched_get_current();
-	if (cur) ud_osl_set_owner(cur->tid);
+/* Запросы от rescan-потока drvm (PCI hotplug): detach/remove контроллера
+ * и пересканирование новых. Исполняются только на потоке владельца. */
+static volatile uint32_t g_detach_pcidev;
+static volatile int      g_detach_pending;
+static volatile int      g_rescan_pending;
 
+static void ud_scan_controllers(void)
+{
 	extern device_t drvs[DRV_DEVICES_MAX_COUNT];
-	int n = 0;
-	for (int i = 0; i < DRV_DEVICES_MAX_COUNT && n < UD_MAX_HC; ++i) {
+	for (int i = 0; i < DRV_DEVICES_MAX_COUNT && g_nctrl < UD_MAX_HC; ++i) {
 		device_t *d = &drvs[i];
 		if (d->bus != BUS_PCI) continue;
 		if (!(d->class_code == 0x0C && d->subclass == 0x03 && d->prog_if == 0x30))
 			continue;
+		pcidev_t want = PCI_DEV(d->bus_num, d->slot, d->func);
+		bool have = false;
+		for (int j = 0; j < g_nctrl; j++) {
+			if (g_ctrls[j] && g_ctrls[j]->pcidev == want) { have = true; break; }
+		}
+		if (have) continue;
 		uint64_t bar = pci_bar_address(d, 0);
 		if (!bar || (d->bars[0] & 1)) {
 			kprintf(0, "[xhci] %02x:%02x.%x: непригодный BAR0\r\n",
@@ -204,13 +211,42 @@ static void xhci_thread(void *arg)
 			continue;
 		}
 		c->pcidev = PCI_DEV(d->bus_num, d->slot, d->func);
-		g_ctrls[n++] = c;
+		g_ctrls[g_nctrl++] = c;
 	}
-	g_nctrl = n;
-	kprintf(0, "[xhci] поток: контроллеров %d\r\n", n);
-	if (n == 0) sched_thread_exit();
+}
+
+static void xhci_thread(void *arg)
+{
+	(void)arg;
+	thread_t *cur = sched_get_current();
+	if (cur) ud_osl_set_owner(cur->tid);
+
+	ud_scan_controllers();
+	kprintf(0, "[xhci] поток: контроллеров %d\r\n", g_nctrl);
 
 	for (;;) {
+		if (g_detach_pending) {
+			g_detach_pending = 0;
+			__sync_synchronize();
+			for (int i = 0; i < g_nctrl; i++) {
+				if (g_ctrls[i] && g_ctrls[i]->pcidev == g_detach_pcidev) {
+					hci_t *c = g_ctrls[i];
+					for (int j = i + 1; j < g_nctrl; j++)
+						g_ctrls[j - 1] = g_ctrls[j];
+					g_nctrl--;
+					kprintf(0, "[xhci] detach контроллера pcidev=0x%08x\r\n",
+						(unsigned)g_detach_pcidev);
+					/* сносит дерево устройств: MSC-диски снимутся через
+					   хук usbdisk_remove, HID - через destroy_poll */
+					detach_controller(c);
+					break;
+				}
+			}
+		}
+		if (g_rescan_pending) {
+			g_rescan_pending = 0;
+			ud_scan_controllers();
+		}
 		/* оригинальный поллинг: хабы (hotplug/coldplug/reset),
 		   HID-отчёты, MSC poll - всё внутри libpayload */
 		usb_poll();
@@ -239,14 +275,24 @@ static int ud_xhci_probe(device_t *dev)
 static int ud_xhci_start(device_t *dev)
 {
 	(void)dev;
+	g_rescan_pending = 1;   /* контроллер мог появиться после первого скана */
 	return 0;
+}
+
+static void ud_xhci_remove(device_t *dev)
+{
+	kprintf(0, "[xhci] контроллер %02x:%02x.%x удалён (PCI), detach в потоке владельца\r\n",
+		dev->bus_num, dev->slot, dev->func);
+	g_detach_pcidev = PCI_DEV(dev->bus_num, dev->slot, dev->func);
+	__sync_synchronize();
+	g_detach_pending = 1;
 }
 
 static const struct driver_ops g_xhci_ops = {
 	.probe = ud_xhci_probe,
 	.start = ud_xhci_start,
 	.stop = NULL,
-	.remove = NULL,
+	.remove = ud_xhci_remove,
 };
 
 static driver_t g_xhci_driver = {

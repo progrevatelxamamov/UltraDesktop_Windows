@@ -4,6 +4,7 @@
 #include <drv/drvf.h>
 #include <drv/drvm.h>
 #include <klog.h>
+#include <scheduler/scheduler.h>
 
 #define DRIVERS_MAX_COUNT (DRV_DEVICES_MAX_COUNT * 2)
 
@@ -174,6 +175,16 @@ void match_driver(device_t *dev) {
     }
 }
 
+/* Периодический rescan PCI: новые устройства пробятся, исчезнувшие
+ * получают stop/remove (pdupdate в drvf.c). Так работает PCI hotplug. */
+static void pci_rescan_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        sched_sleep_ms(2000);
+        drvm_global_devices_update();
+    }
+}
+
 void drvm_init(void) {
     for (uint64_t i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
         if (!drvs_des[i]) continue;
@@ -181,7 +192,10 @@ void drvm_init(void) {
             match_driver(&drvs[i]);
         }
     }
-    first_init = false;
+    if (first_init) {
+        first_init = false;
+        sched_spawn(pci_rescan_thread, NULL, 0);
+    }
 }
 
 void drvm_global_devices_update(void) {
