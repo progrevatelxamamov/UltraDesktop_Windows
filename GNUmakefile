@@ -167,10 +167,13 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine.conf limine-binary/limine-bios.sys ::/boot/limine
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
+	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) bootimage/* ::/; fi
 
-# Default disk image: same ESP layout as .hdd, plus everything from osdata/
-# copied onto the FAT partition (NVIDIA GSP firmware lives there and is loaded
-# at runtime through VFS; it is not built into the kernel).
+# Default disk image: same ESP layout as .hdd, plus bootimage/ and osdata/
+# copied onto the FAT partition. bootimage/ carries the Limine modules from
+# limine.conf (bootlogo.bmp, Drivers/serial.ko) at the ESP root; osdata/
+# carries the runtime payload (NVIDIA GSP firmware, userland, ...) loaded
+# at runtime through VFS; neither is built into the kernel.
 $(IMAGE_NAME).img: limine-binary/limine kernel
 	rm -f $(IMAGE_NAME).img
 	dd if=/dev/zero bs=1024k count=0 seek=$(IMG_SIZE) of=$(IMAGE_NAME).img
@@ -182,6 +185,7 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine.conf limine-binary/limine-bios.sys ::/boot/limine
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
+	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) bootimage/* ::/; fi
 	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/* ::/; fi
 
 .PHONY: clean
