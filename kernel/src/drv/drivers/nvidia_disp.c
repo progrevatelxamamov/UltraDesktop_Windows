@@ -166,6 +166,7 @@ static struct {
     uint32_t second_w, second_h;
     volatile uint8_t *first_mem;
     uint32_t first_w, first_h;
+    uint32_t active_display_id; /* из GSP-опроса: ARM-регистр отдаёт 0 */
 } nv_d;
 
 static struct nv_plane nv_g_plane[NV_HEADS] = {{.x = -1, .y = -1},
@@ -1007,6 +1008,7 @@ static const char *nv_light_up(const struct nvidia_card *card,
         if (display->outputs[i].head == (int)NV_HEAD_ACTIVE)
             active.display_id = display->outputs[i].display_id;
     }
+    nv_d.active_display_id = active.display_id;
     nv_log_head(log, &active, "головка 0 как есть");
     struct nv_head_setup second = nv_head_from_timing(NV_HEAD_SECOND, o->display_id, &o->timing);
     nv_log_head(log, &second, "головка 1 план");
@@ -1078,6 +1080,73 @@ const char *nvidia_disp_prepare_memory(const struct nvidia_card *card,
     if (status)
         return "GSP не принял память дисплея";
     nv_d.memory_ready = true;
+    return NULL;
+}
+
+/* Modeset головки 0 по готовому таймингу (из DRM set_mode). Каналы дисплея
+ * уже открыты GSP bring-up (nv_d.lit): перепрограммируем головку и окно 0,
+ * SOR/линк не трогаем - выход уже обучен под этот display_id. */
+const char *nvidia_disp_apply_mode(const struct nvidia_card *card, int head,
+                                   const struct nvidia_display_timing *t,
+                                   nvidia_log_fn log)
+{
+    if (!card || !t || !t->valid)
+        return "тайминг режима не задан";
+    if (head != 0)
+        return "modeset пока только для головки 0";
+    if (!nv_d.lit || !nv_d.sync)
+        return "дисплей не зажжён: нужен GSP bring-up";
+    if ((uint64_t)t->width * t->height * 4ull > NV_FRAME_BYTES)
+        return "кадр режима не влезает в область первого экрана";
+    struct nv_head_setup active;
+    uint32_t busy = 0;
+    const char *err = nv_read_arm_head(card, &active, &busy);
+    if (err)
+        return err;
+    if (active.view_out == nv_pack_pair(t->width, t->height) &&
+        active.raster_size == nv_pack_pair(t->width + t->h_blank,
+                                           t->height + t->v_blank))
+        return NULL; /* этот режим уже стоит */
+    uint32_t sor = 0;
+    while (sor < NV_MAX_SORS && !(busy & (1u << sor)))
+        ++sor;
+    uint32_t did = nv_d.active_display_id ? nv_d.active_display_id
+                                          : active.display_id;
+    struct nv_head_setup h = nv_head_from_timing(NV_HEAD_ACTIVE, did, t);
+    h.olut = NV_VRAM_OLUT;
+    h.view_in = h.view_out;
+    volatile uint32_t *notify = (volatile uint32_t *)(void *)nv_d.sync;
+
+    /* Фаза 1: SOR как есть + головка (владельцев окон не трогаем). */
+    nv_push_sor_control(&nv_d.core.push, sor,
+                        nvidia_reg_read(card->bar0,
+                                        NV_SOR_ARM + sor * NV_SOR_STEP));
+    nv_push_head(&nv_d.core.push, &h);
+    nv_push_core_update(&nv_d.core.push, 0, 0, 0);
+    if (nv_d.core.push.overflow)
+        return "буфер команд переполнен";
+    nv_log_line(log, "modeset: обновление головки 0");
+    nv_reset_notify(notify);
+    nv_kick(card, &nv_d.core);
+    if (!nv_wait_update(notify, "уведомление головки modeset", log))
+        return "core не закончил modeset головки";
+
+    /* Фаза 2: LUT + окно 0 под новый размер кадра. */
+    struct nv_window_setup w = nv_window_for(t->width, t->height,
+                                             t->width * 4, NV_VRAM_FIRST);
+    nv_push_head_lut(&nv_d.core.push, &h);
+    nv_push_window(&nv_d.first.push, &w);
+    nv_push_core_update(&nv_d.core.push, 1u << NV_WINDOW_FIRST, 0, 0);
+    if (nv_d.core.push.overflow || nv_d.first.push.overflow)
+        return "буфер команд переполнен";
+    nv_log_line(log, "modeset: обновление окна 0");
+    nv_reset_notify(notify);
+    nv_kick(card, &nv_d.first);
+    nv_kick(card, &nv_d.core);
+    if (!nv_wait_update(notify, "уведомление окна modeset", log))
+        return "core не закончил modeset окна";
+    nv_d.first_w = t->width;
+    nv_d.first_h = t->height;
     return NULL;
 }
 

@@ -560,6 +560,9 @@ bool nvidia_gsp_booted(void);
 struct nvidia_second_screen nvidia_gsp_second_screen(
     const struct nvidia_card *card, nvidia_log_fn log);
 const char *nvidia_disp_cursor_enable(nvidia_log_fn log);
+const char *nvidia_disp_apply_mode(const struct nvidia_card *card, int head,
+                                   const struct nvidia_display_timing *timing,
+                                   nvidia_log_fn log);
 const char *nvidia_disp_prepare_memory(const struct nvidia_card *card,
                                        nvidia_log_fn log);
 void nvidia_disp_flip(int head, int buffer);

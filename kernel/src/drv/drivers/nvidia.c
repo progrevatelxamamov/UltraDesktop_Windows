@@ -719,10 +719,57 @@ static int nvidia_drm_set_mode(struct drm_device *dev, int crtc,
 {
     struct nvidia_card *card =
         dev ? (struct nvidia_card *)dev->driver_data : NULL;
-    (void)crtc;
-    (void)mode;
-    if (!card || !nvidia_gsp_booted())
+    if (!card || !mode)
+        return -EINVAL;
+    if (!nvidia_gsp_booted())
         return -ENODEV;
+    if (crtc != 0) {
+        klog_loginfo("[nvidia] modeset: crtc %d не поддержан (только 0)\n\r", crtc);
+        return -EINVAL;
+    }
+    const char *err = nvidia_disp_prepare_memory(card, nvidia_klog_line);
+    if (err) {
+        klog_loginfo("[nvidia] modeset: %s\n\r", err);
+        return -EIO;
+    }
+    uint32_t w = mode->width ? mode->width : mode->hdisplay;
+    uint32_t h = mode->height ? mode->height : mode->vdisplay;
+    if (!w || !h)
+        return -EINVAL;
+
+    struct nvidia_display_timing t;
+    memset(&t, 0, sizeof(t));
+    if (mode->htotal > w && mode->vtotal > h &&
+        mode->hsync_end > mode->hsync_start && mode->vsync_end > mode->vsync_start) {
+        t.width = w;
+        t.height = h;
+        t.h_blank = mode->htotal - w;
+        t.h_front = mode->hsync_start > w ? mode->hsync_start - w : 0;
+        t.h_sync = mode->hsync_end - mode->hsync_start;
+        t.v_blank = mode->vtotal - h;
+        t.v_front = mode->vsync_start > h ? mode->vsync_start - h : 0;
+        t.v_sync = mode->vsync_end - mode->vsync_start;
+        t.hz = mode->clock ? mode->clock * 1000u
+                           : (uint32_t)((uint64_t)mode->htotal * mode->vtotal *
+                                        (mode->refresh ? mode->refresh : 60));
+        /* DRM_MODE_FLAG_NHSYNC/NVSYNC: бит взведён - полярность отрицательная */
+        t.hsync_negative = (mode->flags & 2u) != 0;
+        t.vsync_negative = (mode->flags & 4u) != 0;
+        t.valid = t.h_blank > t.h_front && t.v_blank > t.v_front && t.hz != 0;
+    } else {
+        t = nvidia_reduced_timing60(w, h);
+    }
+    if (!t.valid) {
+        klog_loginfo("[nvidia] modeset: режим %ux%u не задан таймингом\n\r", w, h);
+        return -EINVAL;
+    }
+    err = nvidia_disp_apply_mode(card, crtc, &t, nvidia_klog_line);
+    if (err) {
+        klog_loginfo("[nvidia] modeset %ux%u: %s\n\r", w, h, err);
+        return -EIO;
+    }
+    klog_loginfo("[nvidia] modeset crtc %d: %ux%u @ %u Hz\n\r",
+                 crtc, w, h, (unsigned)(t.hz / 1000u));
     return 0;
 }
 
@@ -757,7 +804,7 @@ static int nvidia_start(device_t *dev)
         int conn = drm_add_connector(drm, "NV0", false);
         if (conn >= 0 && crtc >= 0)
             drm->connectors[conn].crtc_mask = 1u << crtc;
-        klog_loginfo("[nvidia] DRM device %d registered (no modeset without GSP)\n\r",
+        klog_loginfo("[nvidia] DRM device %d registered (modeset после GSP bring-up)\n\r",
                      drm->index);
     }
     return 0;

@@ -10,12 +10,14 @@
 //    формат и тайминги не трогаем - это то, что выставил GOP.
 //  - кадры XRGB8888 и BGRx8888 (BGRx - с обменом R/B в present fbdriver).
 //
-// Чего нет (честно): собственного modeset (link training DP/eDP, PLL,
-// GMBUS/EDID) - в отличие от NVIDIA-драйвера выходы Intel берутся готовыми
-// от прошивки. Если GOP завёл один экран, второй не появится, пока
-// прошивка его не включит (два монитора до загрузки). Полноценный KMS -
-// отдельная задача; здесь важны регистрация устройства, владение
-// скан-аутом и честные два выхода при двух GOP-кадрах.
+// Modeset (Gen8+): intel_drm_set_mode программирует тайминги транскодера
+// (TRANS_HTOTAL/HSYNC/VTOTAL/VBLANK/VSYNC), включает PIPECONF и primary
+// plane - то есть теперь именно мы включаем конвейер, а не прошивка
+// (раньше ensure_plane честно писал "нужен modeset"). PLL и линк
+// (DP/eDP training, GMBUS/EDID) по-прежнему от прошивки: кадр скан-аута -
+// GOP-буфер, поэтому режим обязан совпадать с ним по размеру, иначе
+// set_mode отказывается. Если прошивка завела один экран, второй не
+// появится, пока прошивка его не включит (два монитора до загрузки).
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -26,6 +28,9 @@
 #include <drv/intel.h>
 #include <limine.h>
 #include <stb.h>
+#include <drm/drm.h>
+#include <mm/malloc.h>
+#include <errno.h>
 
 extern struct limine_framebuffer *boot_framebuffer(void);
 extern struct limine_framebuffer *boot_framebuffer_n(int n);
@@ -38,6 +43,15 @@ extern int boot_framebuffer_count(void);
 #define PLANE_STRIDE(pipe) (0x701b0u + (uint64_t)(pipe) * 0x4000u)
 #define PIPECONF(pipe)     (0x70008u + (uint64_t)(pipe) * 0x1000u)
 #define PIPECONF_ENABLE    (1u << 31)
+/* Транскодер Gen8+: тайминги кадра (значения минус один).
+   HBLANK (0x60004) сознательно не пишем: на части поколений по этому
+   смещению живёт PIPE_SRC, а его значение от прошивки для GOP-кадра
+   уже верно. */
+#define TRANS_HTOTAL(pipe) (0x60000u + (uint64_t)(pipe) * 0x1000u)
+#define TRANS_HSYNC(pipe)  (0x60008u + (uint64_t)(pipe) * 0x1000u)
+#define TRANS_VTOTAL(pipe) (0x6000cu + (uint64_t)(pipe) * 0x1000u)
+#define TRANS_VBLANK(pipe) (0x60010u + (uint64_t)(pipe) * 0x1000u)
+#define TRANS_VSYNC(pipe)  (0x60014u + (uint64_t)(pipe) * 0x1000u)
 
 static volatile uint8_t *g_mmio;
 static uint16_t g_devid;
@@ -116,6 +130,9 @@ static void ensure_plane(int pipe, const struct limine_framebuffer *fb) {
 
 static int intel_probe(device_t *dev) {
     if (dev->vendor_id != 0x8086) return -1;
+    uint32_t cmd = pci_cfg_read32(dev->bus_num, dev->slot, dev->func, 0x04);
+    pci_cfg_write32(dev->bus_num, dev->slot, dev->func, 0x04,
+                    cmd | (1u << 1) | (1u << 2)); /* MEM + MASTER */
     g_devid = dev->product_id;
     g_gen8plus = devid_gen8plus(g_devid);
 
@@ -168,9 +185,122 @@ static int intel_probe(device_t *dev) {
     return 0;
 }
 
+/* Дополнить режим правдоподобными таймингами, если DRM-слой их не дал
+    * (наши же режимы ниже регистрируются с синтезированными таймингами). */
+static void intel_synth_timing(const struct drm_mode_info *m,
+                               struct drm_mode_info *out)
+{
+    *out = *m;
+    uint32_t w = m->width ? m->width : m->hdisplay;
+    uint32_t h = m->height ? m->height : m->vdisplay;
+    if (!w || !h)
+        return;
+    if (!out->width) out->width = w;
+    if (!out->height) out->height = h;
+    if (!out->hdisplay) out->hdisplay = w;
+    if (!out->vdisplay) out->vdisplay = h;
+    if (out->htotal <= out->hdisplay) {
+        out->hsync_start = out->hdisplay + 8;
+        out->hsync_end = out->hdisplay + 8 + 32;
+        out->htotal = out->hdisplay + 160;
+    }
+    if (out->vtotal <= out->vdisplay) {
+        uint32_t vs = out->vdisplay;
+        out->vsync_start = vs + 3;
+        out->vsync_end = vs + 8;
+        out->vtotal = vs + (vs >> 5) + 8;
+    }
+}
+
+static int intel_drm_set_mode(struct drm_device *dev, int crtc,
+                              const struct drm_mode_info *mode)
+{
+    (void)dev;
+    if (!mode || !g_mmio || crtc < 0 || crtc >= g_nfb)
+        return -ENODEV;
+    if (!g_gen8plus) {
+        kprintf(0, "[intel] modeset: поколение %04x не Gen8+, только GOP-путь\r\n",
+                g_devid);
+        return -ENODEV;
+    }
+    const struct limine_framebuffer *fb = g_fb[crtc];
+    struct drm_mode_info m;
+    intel_synth_timing(mode, &m);
+    if (m.width != fb->width || m.height != fb->height) {
+        kprintf(0, "[intel] modeset pipe %c: режим %ux%u не совпадает с GOP-кадром %ux%u - отказ (PLL/линк не перепрограммируются)\r\n",
+                'A' + crtc, (unsigned)m.width, (unsigned)m.height,
+                (unsigned)fb->width, (unsigned)fb->height);
+        return -EINVAL;
+    }
+    uint32_t oldconf = mmio_read(PIPECONF(crtc));
+    mmio_write(TRANS_HTOTAL(crtc), ((m.htotal - 1) << 16) | (m.hdisplay - 1));
+    mmio_write(TRANS_HSYNC(crtc), ((m.hsync_end - 1) << 16) | (m.hsync_start - 1));
+    mmio_write(TRANS_VTOTAL(crtc), ((m.vtotal - 1) << 16) | (m.vdisplay - 1));
+    mmio_write(TRANS_VBLANK(crtc), ((m.vtotal - 1) << 16) | (m.vsync_start - 1));
+    mmio_write(TRANS_VSYNC(crtc), ((m.vsync_end - 1) << 16) | (m.vsync_start - 1));
+    mmio_write(PIPECONF(crtc), oldconf | PIPECONF_ENABLE);
+    mmio_write(PLANE_STRIDE(crtc), (uint32_t)(fb->pitch / 64));
+    mmio_write(PLANE_SURF(crtc), (uint32_t)(uintptr_t)fb->address);
+    uint32_t ctl = mmio_read(PLANE_CTL(crtc));
+    mmio_write(PLANE_CTL(crtc), ctl | PLANE_CTL_ENABLE);
+    kprintf(0, "[intel] modeset pipe %c: %ux%u ht=%u vt=%u PIPECONF=%08x (был %08x)\r\n",
+            'A' + crtc, (unsigned)m.width, (unsigned)m.height,
+            (unsigned)m.htotal, (unsigned)m.vtotal,
+            mmio_read(PIPECONF(crtc)), oldconf);
+    return 0;
+}
+
+static const struct drm_driver_ops g_intel_drm_ops = {
+    .set_mode = intel_drm_set_mode,
+    .cleanup = NULL,
+};
+
 static int intel_start(device_t *dev) {
     (void)dev;
-    return g_probed ? 0 : -1;
+    if (!g_probed)
+        return -1;
+    struct drm_device *drm = drm_register_device("intel", &g_intel_drm_ops);
+    if (drm) {
+        for (int i = 0; i < g_nfb; i++) {
+            const struct limine_framebuffer *fb = g_fb[i];
+            int crtc = drm_add_crtc(drm);
+            struct drm_fb *dfb = calloc(1, sizeof(*dfb));
+            if (dfb) {
+                dfb->id = drm->next_fb_id++;
+                dfb->width = (uint32_t)fb->width;
+                dfb->height = (uint32_t)fb->height;
+                dfb->pitch = (uint32_t)fb->pitch;
+                dfb->bpp = fb->bpp;
+                dfb->phys = (uint64_t)(uintptr_t)fb->address;
+                dfb->virt = fb->address;
+                dfb->size = (uint64_t)fb->pitch * fb->height;
+                dfb->is_primary = (i == 0);
+                dfb->device_backed = true;
+                dfb->next = drm->fbs;
+                drm->fbs = dfb;
+            }
+            struct drm_mode_info mode;
+            memset(&mode, 0, sizeof(mode));
+            mode.width = (uint32_t)fb->width;
+            mode.height = (uint32_t)fb->height;
+            mode.hdisplay = mode.width;
+            mode.vdisplay = mode.height;
+            intel_synth_timing(&mode, &mode);
+            char cname[16];
+            stbsp_snprintf(cname, sizeof(cname), "IGD%d", i);
+            int conn = drm_add_connector(drm, cname, true);
+            if (conn >= 0) {
+                drm->connectors[conn].crtc_mask =
+                    crtc >= 0 ? (1u << crtc) : 1u;
+                drm_add_mode(drm, conn, &mode);
+            }
+            if (crtc >= 0 && dfb)
+                drm_set_crtc(drm, crtc, dfb->id);
+        }
+        kprintf(0, "[intel] DRM: устройство %d, выходов %d (modeset Gen8+)\r\n",
+                drm->index, g_nfb);
+    }
+    return 0;
 }
 
 static const struct driver_ops g_intel_ops = {
