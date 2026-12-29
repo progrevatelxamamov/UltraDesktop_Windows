@@ -35,6 +35,10 @@ static int32_t  s_screen_h = 768;
 static uint32_t s_mouse_buttons = 0;
 static uint32_t s_modifiers = 0;
 static uint64_t s_key_bitmap[KEY_BITMAP_WORDS] = {0};
+/* Lock-клавиши (Caps/Num/Scroll) переключились: разослать LED устройствам.
+   Флаг ставится в update_state под отключёнными IRQ, сама рассылка -
+   в push_event уже после irq_restore (колбэки могут ждать аппарат). */
+static bool s_led_dirty = false;
 
 /* ========================================================================= */
 /*                          IRQ-БЕЗОПАСНЫЕ БЛОКИРОВКИ                        */
@@ -175,13 +179,13 @@ static void inout_update_state(uint16_t type, uint16_t code, int32_t value) {
                 else s_modifiers &= ~INOUT_MOD_SUPER;
                 break;
             case KEY_CAPSLOCK:
-                if (value == 1) s_modifiers ^= INOUT_MOD_CAPSLOCK;
+                if (value == 1) { s_modifiers ^= INOUT_MOD_CAPSLOCK; s_led_dirty = true; }
                 break;
             case KEY_NUMLOCK:
-                if (value == 1) s_modifiers ^= INOUT_MOD_NUMLOCK;
+                if (value == 1) { s_modifiers ^= INOUT_MOD_NUMLOCK; s_led_dirty = true; }
                 break;
             case KEY_SCROLLLOCK:
-                if (value == 1) s_modifiers ^= INOUT_MOD_SCROLLLOCK;
+                if (value == 1) { s_modifiers ^= INOUT_MOD_SCROLLLOCK; s_led_dirty = true; }
                 break;
             default:
                 break;
@@ -283,6 +287,21 @@ void inout_push_event(inout_device_t *dev, uint16_t type, uint16_t code, int32_t
     }
 
     irq_restore(flags);
+
+    /* Рассылка состояния lock-LED всем клавиатурам (PS/2, USB HID...).
+       Байт - биты INOUT_MOD_*; каждый драйвер трактует их по-своему. */
+    if (s_led_dirty) {
+        s_led_dirty = false;
+        inout_leds_broadcast();
+    }
+}
+
+void inout_leds_broadcast(void) {
+    uint8_t leds = (uint8_t)(s_modifiers & (INOUT_MOD_CAPSLOCK | INOUT_MOD_NUMLOCK | INOUT_MOD_SCROLLLOCK));
+    for (inout_device_t *d = s_dev_list; d; d = d->next) {
+        if (d->type == INOUT_DEV_KEYBOARD && d->set_leds)
+            d->set_leds(d, leds);
+    }
 }
 
 bool inout_pop_event(inout_event_t *out_ev) {

@@ -31,6 +31,8 @@
 #include <syscall/syscall.h>
 #include <drm/drm.h>
 #include <drv/nvidia.h>
+#include <drv/xhci.h>
+#include <drv/intel.h>
 #include <services/irqservice.h>
 #include <services/diskservice.h>
 #include <fs/vfs.h>
@@ -93,11 +95,19 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
     .revision = 0
 };
 
+struct limine_framebuffer *boot_framebuffer_n(int n);
+
 struct limine_framebuffer *boot_framebuffer(void) {
+    return boot_framebuffer_n(0);
+}
+
+/* n-й GOP-кадр Limine (0 - первый монитор, 1 - второй, если прошивка
+   завела два; нужно Intel-драйверу для второго выхода) */
+struct limine_framebuffer *boot_framebuffer_n(int n) {
     if (framebuffer_request.response == NULL ||
-        framebuffer_request.response->framebuffer_count < 1)
+        n < 0 || (uint64_t)n >= framebuffer_request.response->framebuffer_count)
         return NULL;
-    return framebuffer_request.response->framebuffers[0];
+    return framebuffer_request.response->framebuffers[n];
 }
 
 // Finally, define the start and end markers for the Limine requests.
@@ -519,6 +529,7 @@ void kmain(void) {
     register_driver(&g_nvme_driver);
     rtl8168_driver_register();
     nvidia_driver_register();
+    intel_driver_register();   /* iGPU: выходы для fbdriver (GOP-кадры) */
     klog_loginfo("Drivers successfully registered!\n\r");
 
     /* GSP поднимается в отдельном потоке: прошивки читаются с ESP, FWSEC и
@@ -530,6 +541,10 @@ void kmain(void) {
     inout_init();
     inout_set_screen_bounds(framebuffer_request.response->framebuffers[0]->width, framebuffer_request.response->framebuffers[0]->height);
     klog_loginfo("Inoutserivce successfully started!\n\r");
+
+    /* xHCI (USB): свой поток перечисления/опроса - клавиатура, мышь,
+       флешки. Регистрируем после inout_init: поток сразу пишет в сервис. */
+    xhci_driver_register();
 
     klog_loginfo("LWIP and OSLlwip starting...\n\r");
     sys_init();

@@ -6,8 +6,8 @@
  * копировщике или маленькой повреждённой области - построчно memcpy.
  * Два монитора: виртуальный рабочий стол WM = оба экрана встык
  * (первый слева, второй справа, верхняя кромка общая), present режет
- * damage-прямоугольник по каждому выходу. Без NVIDIA - один Limine-кадр,
- * как раньше (маски каналов прошивки).
+ * damage-прямоугольник по каждому выходу. Выходы пробуются в порядке:
+ * NVIDIA, Intel iGPU (GOP-кадры), иначе один Limine-кадр (маски каналов).
  */
 #include <gfx/wm.h>
 #include <gfx/ssfn.h>
@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <services/inoutservice.h>
 #include <drv/nvidia.h>
+#include <drv/intel.h>
 #include <mm/pmm.h>
 
 extern struct limine_framebuffer *boot_framebuffer(void);
@@ -31,6 +32,7 @@ typedef struct {
     int pitch; /* байт на строку */
     int xoff;  /* левый край в виртуальном рабочем столе */
     bool ea;   /* NVIDIA VRAM: доступен CardBlit (CE) */
+    bool bgra; /* кадр в XRGB8888/BGRA: быстрый путь без конверсии каналов */
 } ud_output_t;
 
 static ud_output_t g_out[UD_MAX_OUTPUTS];
@@ -142,7 +144,7 @@ static void present_output(const ud_output_t *o, const ud_surface *back,
         const uint32_t *src_row = back->px + (size_t)y * (size_t)back->stride + cx0;
         uint32_t *dst = (uint32_t *)(dst_row + (size_t)lx * 4u);
         int x;
-        if (o->ea || g_fast_bgra) {
+        if (o->ea || o->bgra || g_fast_bgra) {
             for (x = 0; x < w; x++)
                 dst[x] = src_row[x] | 0xFF000000u;
         } else {
@@ -196,6 +198,33 @@ static int probe_outputs(void)
             g_out_count = 2;
         }
         return 0;
+    }
+    /* Intel iGPU: те же выходы, что у NVIDIA (lit + два кадра) */
+    if (intel_disp_lit()) {
+        uint32_t iw1 = 0, ih1 = 0, ip1 = 0, iw2 = 0, ih2 = 0, ip2 = 0;
+        volatile uint8_t *ifirst = intel_first_fb(&iw1, &ih1, &ip1);
+        volatile uint8_t *isecond = intel_second_fb(&iw2, &ih2, &ip2);
+        if (ifirst && iw1 && ih1) {
+            g_out[0].mem = ifirst;
+            g_out[0].w = (int)iw1;
+            g_out[0].h = (int)ih1;
+            g_out[0].pitch = (int)ip1;
+            g_out[0].xoff = 0;
+            g_out[0].ea = false;
+            g_out[0].bgra = true;   /* драйвер гарантирует XRGB8888 */
+            g_out_count = 1;
+            if (isecond && iw2 && ih2) {
+                g_out[1].mem = isecond;
+                g_out[1].w = (int)iw2;
+                g_out[1].h = (int)ih2;
+                g_out[1].pitch = (int)ip2;
+                g_out[1].xoff = (int)iw1;
+                g_out[1].ea = false;
+                g_out[1].bgra = true;
+                g_out_count = 2;
+            }
+            return 0;
+        }
     }
     g_fb = boot_framebuffer();
     if (!g_fb || !g_fb->address || g_fb->bpp != 32)
