@@ -1559,6 +1559,10 @@ static int unicode_to_cp437(uint64_t code_point) {
         return 0xdb;             // █
     }
 
+    /* Кириллица U+0400..U+047F -> вторая страница встроенного шрифта (глифы 256..383) */
+    if (code_point >= 0x0400 && code_point <= 0x047f)
+        return 256 + (int)(code_point - 0x0400);
+
     switch (code_point) {
         case 0x263a: return 1;
         case 0x263b: return 2;
