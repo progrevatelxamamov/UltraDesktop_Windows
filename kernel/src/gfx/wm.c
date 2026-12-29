@@ -65,6 +65,13 @@ uint64_t udwm_now_ms(void)
 #define COL_BTN_CLOSE_HOVER UD_RGB(232, 17, 35)
 #define BTN_W 45
 
+/* Зона захвата края окна для resize (рамка всего 2px - пальцем/мышью
+ * по ней не попасть, поэтому зона шире и захватывается внутрь окна). */
+#define RESIZE_GRAB 6
+enum { EDGE_L = 1, EDGE_R = 2, EDGE_T = 4, EDGE_B = 8 };
+#define RESIZE_MIN_CW 80
+#define RESIZE_MIN_CH 48
+
 typedef struct {
     ud_rect rects[MAX_DAMAGE];
     int count;
@@ -90,6 +97,13 @@ static struct {
     uint32_t mods;
     ud_window_t *drag_win;
     int drag_dx, drag_dy;
+    ud_window_t *resize_win;
+    int resize_edges; /* биты EDGE_* */
+    int resize_gx, resize_gy;
+    ud_rect resize_from;
+    ud_rect monitors[4];
+    int nmonitors;
+    void (*meta_hook)(void);
     uint64_t last_down_ms;
     ud_window_t *last_down_win;
     int last_down_x, last_down_y;
@@ -134,6 +148,8 @@ static bool has_shadow(const ud_window_t *w)
 {
     return (w->flags & UDWF_DECOR) && !(w->flags & UDWF_NOSHADOW) && !w->maximized;
 }
+
+static int resize_hit_of(const ud_window_t *w, int x, int y);
 
 /* ------------------------------------------------------------------ */
 /* Warp: построчная деформация окна (ui/warp.hpp ЫвакОС)               */
@@ -449,6 +465,8 @@ static void remove_from_list(ud_window_t *w)
     udwm_damage(footprint(w));
     if (g_wm.drag_win == w)
         g_wm.drag_win = NULL;
+    if (g_wm.resize_win == w)
+        g_wm.resize_win = NULL;
     for (; i + 1 < g_wm.n; i++)
         g_wm.order[i] = g_wm.order[i + 1];
     g_wm.n--;
@@ -458,6 +476,7 @@ static void remove_from_list(ud_window_t *w)
 static void free_window(ud_window_t *w)
 {
     drop_warp(w);
+    ud_surface_free(&w->warp_surf);
     if (w->surf_owned)
         ud_surface_free(&w->surf);
     else {
@@ -964,6 +983,19 @@ void udwm_restore(ud_window_t *w)
     udwm_focus(w);
 }
 
+static ud_rect monitor_for_window(const ud_window_t *w)
+{
+    int cx = w->frame.x + w->frame.w / 2;
+    int cy = w->frame.y + w->frame.h / 2;
+    int i;
+    for (i = 0; i < g_wm.nmonitors; i++)
+        if (ud_rect_contains(g_wm.monitors[i], cx, cy))
+            return g_wm.monitors[i];
+    if (g_wm.nmonitors > 0)
+        return g_wm.monitors[0];
+    return ud_rect_make(0, 0, g_wm.scr_w, g_wm.scr_h);
+}
+
 void udwm_toggle_maximize(ud_window_t *w)
 {
     ud_rect old, nw;
@@ -976,7 +1008,7 @@ void udwm_toggle_maximize(ud_window_t *w)
         w->maximized = false;
     } else {
         w->restore_frame = w->frame;
-        nw = ud_rect_make(0, 0, g_wm.scr_w, g_wm.scr_h);
+        nw = monitor_for_window(w); /* свой экран, а не весь виртуальный стол */
         w->maximized = true;
     }
     w->anim_from = old;
@@ -1151,54 +1183,54 @@ static void draw_decor(ud_painter_t *p, ud_window_t *w, ud_rect f)
 static void draw_warped(ud_painter_t *p, ud_window_t *w)
 {
     ud_rect b = w->warp.bounds;
-    int bdr = border_w(w);
-    int th = title_h(w);
-    ud_color title_c = (g_wm.focused == w) ? COL_TITLE_ON : COL_TITLE_OFF;
-    ud_color frame_c = (g_wm.focused == w) ? COL_FRAME_ON : COL_FRAME_OFF;
+    ud_rect fw = ud_rect_make(0, 0, w->frame.w, w->frame.h);
     int y;
     if (has_shadow(w))
         ud_draw_soft_shadow(p, b, UDWM_RADIUS, 18, 120u * w->opacity / 255u);
+    /* Цельный кадр окна (декор: рамка, заголовок, кнопки + клиент) в
+     * запасную поверхность: warp деформирует картинку целиком, а не
+     * только клиентские внутренности плоскими цветами рамки. Opacity
+     * премультипликативно применится внутри draw_decor/blit_client,
+     * композит ниже - обычным ud_over. */
+    if (w->warp_surf.w != w->frame.w || w->warp_surf.h != w->frame.h) {
+        ud_surface_free(&w->warp_surf);
+        if (!ud_surface_alloc(&w->warp_surf, w->frame.w, w->frame.h))
+            return;
+    }
+    {
+        ud_painter_t tp;
+        ud_surface_clear(&w->warp_surf, 0);
+        ud_painter_init(&tp, &w->warp_surf);
+        tp.alpha = 255;
+        draw_decor(&tp, w, fw);
+        blit_client(&tp, w, fw);
+    }
     for (y = b.y; y < b.y + b.h; y++) {
         ud_warp_row_t row;
         int fr, x, x1;
+        const uint32_t *srow;
+        uint32_t *drow;
         if (y < p->clip.y || y >= p->clip.y + p->clip.h)
             continue;
         if (y - b.y < 0 || y - b.y >= w->warp.count)
             continue;
         row = w->warp.rows[y - b.y];
-        if (row.src < 0)
+        if (row.src < 0 || row.src >= w->warp_surf.h)
             continue;
         fr = row.src;
         x1 = row.x1;
+        srow = w->warp_surf.px + (size_t)fr * (size_t)w->warp_surf.stride;
+        drow = g_wm.back.px + (size_t)y * (size_t)g_wm.back.stride;
         for (x = row.x0; x < x1; x++) {
-            uint32_t drow_off;
-            uint32_t *drow;
-            uint32_t src;
             int fc;
             if (x < p->clip.x || x >= p->clip.x + p->clip.w)
                 continue;
+            if (x < 0 || x >= g_wm.back.w)
+                continue;
             fc = (x1 > row.x0) ? (x - row.x0) * w->frame.w / (x1 - row.x0) : 0;
-            drow_off = (uint32_t)x;
-            drow = g_wm.back.px + (size_t)y * (size_t)g_wm.back.stride;
-            if (fr < th + bdr) {
-                if (fc < bdr || fc >= w->frame.w - bdr || fr < bdr)
-                    src = ud_premul(frame_c);
-                else
-                    src = ud_premul(title_c);
-                drow[drow_off] = ud_over_alpha(drow[drow_off], src, (int)w->opacity);
-            } else {
-                int cr = fr - (th + bdr);
-                int ccw = w->frame.w - 2 * bdr;
-                int sx = ccw > 0 ? (fc - bdr) * w->surf.w / ccw : 0;
-                if (fc < bdr || fc >= w->frame.w - bdr) {
-                    src = ud_premul(frame_c);
-                } else if (cr >= 0 && cr < w->surf.h && sx >= 0 && sx < w->surf.w) {
-                    src = w->surf.px[(size_t)cr * (size_t)w->surf.stride + sx];
-                } else {
-                    continue;
-                }
-                drow[drow_off] = ud_over_alpha(drow[drow_off], src, (int)w->opacity);
-            }
+            if (fc < 0 || fc >= w->warp_surf.w)
+                continue;
+            drow[x] = ud_over(drow[x], srow[fc]);
         }
     }
 }
@@ -1363,6 +1395,13 @@ static uint8_t cursor_kind_at(int mx, int my)
             continue;
         f = w->frame;
         if (mx >= f.x && mx < f.x + f.w && my >= f.y && my < f.y + f.h) {
+            int e = resize_hit_of(w, mx, my);
+            if (e) {
+                if ((e & (EDGE_L | EDGE_R)) && (e & (EDGE_T | EDGE_B)))
+                    return (e & EDGE_L) ? ((e & EDGE_T) ? 5 : 6)
+                                        : ((e & EDGE_T) ? 6 : 5);
+                return (e & (EDGE_L | EDGE_R)) ? 3 : 4;
+            }
             return w->frame_driven ? w->client_cursor : 0;
         }
     }
@@ -1462,6 +1501,29 @@ static void repaint_window(ud_window_t *w)
 /* Ввод                                                                */
 /* ------------------------------------------------------------------ */
 
+/* Края окна под курсором (для resize и курсоров): зона захвата шире
+ * видимой рамки, углы дают диагональные края. */
+static int resize_hit_of(const ud_window_t *w, int x, int y)
+{
+    ud_rect f;
+    int e = 0;
+    if (!w || w->maximized || !(w->flags & UDWF_RESIZE))
+        return 0;
+    f = anim_frame(w);
+    if (x < f.x - RESIZE_GRAB || x >= f.x + f.w + RESIZE_GRAB ||
+        y < f.y - RESIZE_GRAB || y >= f.y + f.h + RESIZE_GRAB)
+        return 0;
+    if (x < f.x + RESIZE_GRAB)
+        e |= EDGE_L;
+    if (x >= f.x + f.w - RESIZE_GRAB)
+        e |= EDGE_R;
+    if (y < f.y + RESIZE_GRAB)
+        e |= EDGE_T;
+    if (y >= f.y + f.h - RESIZE_GRAB)
+        e |= EDGE_B;
+    return e;
+}
+
 static ud_window_t *window_at(int x, int y)
 {
     int i;
@@ -1519,6 +1581,46 @@ static void handle_motion_to(int x, int y)
         g_wm.cursor_rect = cursor_rect_at(x, y);
         g_wm.cursor_rect_valid = true;
         udwm_damage(g_wm.cursor_rect);
+    }
+    if (g_wm.resize_win && !g_wm.resize_win->dead) {
+        ud_window_t *w = g_wm.resize_win;
+        ud_rect f = g_wm.resize_from;
+        int b = border_w(w);
+        int t = title_h(w);
+        int minw = RESIZE_MIN_CW + 2 * b;
+        int minh = RESIZE_MIN_CH + t + 2 * b;
+        if (g_wm.resize_edges & EDGE_R)
+            f.w = g_wm.resize_from.w + (x - g_wm.resize_gx);
+        if (g_wm.resize_edges & EDGE_B)
+            f.h = g_wm.resize_from.h + (y - g_wm.resize_gy);
+        if (g_wm.resize_edges & EDGE_L) {
+            int d = x - g_wm.resize_gx;
+            f.x = g_wm.resize_from.x + d;
+            f.w = g_wm.resize_from.w - d;
+        }
+        if (g_wm.resize_edges & EDGE_T) {
+            int d = y - g_wm.resize_gy;
+            f.y = g_wm.resize_from.y + d;
+            f.h = g_wm.resize_from.h - d;
+        }
+        if (f.w < minw) {
+            if (g_wm.resize_edges & EDGE_L)
+                f.x -= minw - f.w;
+            f.w = minw;
+        }
+        if (f.h < minh) {
+            if (g_wm.resize_edges & EDGE_T)
+                f.y -= minh - f.h;
+            f.h = minh;
+        }
+        if (f.x != w->frame.x || f.y != w->frame.y ||
+            f.w != w->frame.w || f.h != w->frame.h) {
+            udwm_damage(footprint(w));
+            w->frame.x = f.x;
+            w->frame.y = f.y;
+            (void)udwm_resize_client(w, f.w - 2 * b, f.h - t - 2 * b);
+        }
+        return;
     }
     if (g_wm.drag_win && !g_wm.drag_win->dead) {
         ud_window_t *w = g_wm.drag_win;
@@ -1580,6 +1682,22 @@ static void handle_button(int button, bool down)
         g_wm.buttons &= ~button;
 
     if (!down) {
+        if (g_wm.resize_win && button == UDBTN_LEFT) {
+            ud_window_t *rw = g_wm.resize_win;
+            g_wm.resize_win = NULL;
+            if (!rw->dead && shown(rw)) {
+                cp = udwm_to_client(rw, g_wm.mx, g_wm.my);
+                memset(&e, 0, sizeof(e));
+                e.type = UDMOUSE_UP;
+                e.x = cp.x;
+                e.y = cp.y;
+                e.button = button;
+                e.buttons = g_wm.buttons;
+                e.mods = g_wm.mods;
+                deliver_mouse(rw, &e);
+            }
+            return;
+        }
         target = g_wm.drag_win ? g_wm.drag_win : window_at(g_wm.mx, g_wm.my);
         g_wm.drag_win = NULL;
         if (target && shown(target)) {
@@ -1611,6 +1729,25 @@ static void handle_button(int button, bool down)
     g_wm.last_down_win = target;
     g_wm.last_down_x = g_wm.mx;
     g_wm.last_down_y = g_wm.my;
+
+    if (button == UDBTN_LEFT && (target->flags & UDWF_RESIZE)) {
+        /* Кнопки заголовка главнее края (правый верхний угол - крестик),
+           а двойной щелчок по верхней кромке заголовка - maximize. */
+        bool on_btn = (target->flags & UDWF_DECOR) &&
+                      (btn_hit(target, 0, g_wm.mx, g_wm.my) ||
+                       btn_hit(target, 1, g_wm.mx, g_wm.my) ||
+                       btn_hit(target, 2, g_wm.mx, g_wm.my));
+        int e = on_btn ? 0 : resize_hit_of(target, g_wm.mx, g_wm.my);
+        if (e && !(e == EDGE_T && clicks == 2 &&
+                   g_wm.my < udwm_client_rect(target).y)) {
+            g_wm.resize_win = target;
+            g_wm.resize_edges = e;
+            g_wm.resize_gx = g_wm.mx;
+            g_wm.resize_gy = g_wm.my;
+            g_wm.resize_from = target->frame;
+            return;
+        }
+    }
 
     if ((target->flags & UDWF_DECOR) && button == UDBTN_LEFT) {
         if (btn_hit(target, 0, g_wm.mx, g_wm.my)) {
@@ -1756,10 +1893,13 @@ static void poll_input(void)
                 break;
             case KEY_LEFTMETA:
             case KEY_RIGHTMETA:
-                if (ev.value)
+                if (ev.value) {
                     g_wm.mods |= MOD_META;
-                else
+                    if (g_wm.meta_hook)
+                        g_wm.meta_hook();
+                } else {
                     g_wm.mods &= ~MOD_META;
+                }
                 break;
             default:
                 break;
@@ -1831,6 +1971,8 @@ int udwm_init(int width, int height, ud_present_fn present, void *present_ctx)
     g_wm.scr_h = height;
     g_wm.present = present;
     g_wm.present_ctx = present_ctx;
+    g_wm.monitors[0] = ud_rect_make(0, 0, width, height);
+    g_wm.nmonitors = 1;
     g_wm.anim.speed_pct = 100;
     g_wm.anim.open_kind = UDOPEN_GLIDE;
     g_wm.anim.min_kind = UDMIN_LAMP;
@@ -1854,6 +1996,49 @@ void udwm_shutdown(void)
 
 int udwm_screen_w(void) { return g_wm.scr_w; }
 int udwm_screen_h(void) { return g_wm.scr_h; }
+
+void udwm_set_monitors(const ud_rect *rects, int n)
+{
+    int i;
+    if (!rects || n <= 0) {
+        g_wm.monitors[0] = ud_rect_make(0, 0, g_wm.scr_w, g_wm.scr_h);
+        g_wm.nmonitors = 1;
+        return;
+    }
+    if (n > 4)
+        n = 4;
+    for (i = 0; i < n; i++)
+        g_wm.monitors[i] = rects[i];
+    g_wm.nmonitors = n;
+}
+
+int udwm_monitor_count(void)
+{
+    return g_wm.nmonitors > 0 ? g_wm.nmonitors : 1;
+}
+
+ud_rect udwm_monitor_rect(int i)
+{
+    if (i < 0 || i >= g_wm.nmonitors)
+        return ud_rect_make(0, 0, g_wm.scr_w, g_wm.scr_h);
+    return g_wm.monitors[i];
+}
+
+ud_rect udwm_monitor_at(int x, int y)
+{
+    int i;
+    for (i = 0; i < g_wm.nmonitors; i++)
+        if (ud_rect_contains(g_wm.monitors[i], x, y))
+            return g_wm.monitors[i];
+    if (g_wm.nmonitors > 0)
+        return g_wm.monitors[0];
+    return ud_rect_make(0, 0, g_wm.scr_w, g_wm.scr_h);
+}
+
+void udwm_set_meta_hook(void (*fn)(void))
+{
+    g_wm.meta_hook = fn;
+}
 
 void udwm_set_anim_config(const ud_anim_config_t *cfg)
 {

@@ -198,6 +198,7 @@ struct ud_window {
     uint32_t opacity; /* 0..255 */
     ud_warp_t warp;
     bool warping;
+    ud_surface warp_surf; /* цельный кадр (декор+клиент) для warp-анимаций */
 
     int timer_ms;
     uint64_t next_timer;
@@ -235,6 +236,14 @@ int udwm_init(int width, int height, ud_present_fn present, void *present_ctx);
 void udwm_shutdown(void);
 int udwm_screen_w(void);
 int udwm_screen_h(void);
+/* Мониторы виртуального рабочего стола: maximize работает на экране
+ * окна, а не на всём объединённом столе. Задаёт fbdriver при init. */
+void udwm_set_monitors(const ud_rect *rects, int n);
+int udwm_monitor_count(void);
+ud_rect udwm_monitor_rect(int i);
+ud_rect udwm_monitor_at(int x, int y);
+/* Хук клавиши Win (META): оболочка вешает на него меню Пуск. */
+void udwm_set_meta_hook(void (*fn)(void));
 typedef struct ud_font ud_font_t; /* gfx/ssfn.h */
 void udwm_set_font(const ud_font_t *font);
 void udwm_set_anim_config(const ud_anim_config_t *cfg);
@@ -304,6 +313,9 @@ void udwm_set_client_cursor(ud_window_t *win, uint8_t kind);
 void udgfx_demo(void);
 /* Инициализация из Limine-кадра: бэкенд present в fbdriver.c. */
 int udgfx_init_from_bootfb(void);
+/* Зеркалирование: второй выход показывает копию первого экрана (fbdriver). */
+void udgfx_set_mirror(bool on);
+bool udgfx_mirror(void);
 void udgfx_clear_bootfb(void);
 
 #ifdef __cplusplus
