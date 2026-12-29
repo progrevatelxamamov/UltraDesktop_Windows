@@ -3272,12 +3272,21 @@ static usbdev_t *ud_enumerate_port(hci_t *controller, ud_hub_t *hub, int port) {
             ud_hub_t *hh = ud_hub_new(dev, np, hub->depth + 1, 0);
             if (hh) {
                 kprintf(0, "[xhci] хаб слот %d: портов %d\r\n", dev->address, np);
+                /* Как generic_hub_init в libpayload: запитать все порты сразу.
+                   Bus-powered хабы без питания портов не видят устройства
+                   (Connection=0), и перечисление до них просто не доходит. */
+                for (int p = 1; p <= np; ++p)
+                    ud_hub_feature(dev, 1, UD_HUB_PORT_POWER, p);
+                mdelay(20);
                 for (int p = 1; p <= np; ++p) {
                     int conn = ud_port_connected(hh, p);
                     if (conn == 1) {
                         usbdev_t *child = ud_enumerate_port(controller, hh, p);
                         if (child) hh->children[p - 1] = child;
                         else hh->fails[p - 1] = 1;
+                    } else {
+                        kprintf(0, "[xhci] хаб %d порт %d: не подключено (статус %d)\r\n",
+                                dev->address, p, conn);
                     }
                 }
             }
@@ -3336,7 +3345,9 @@ static void ud_scan_hub(ud_hub_t *h) {
         } else {
             uint16_t st, ch;
             if (ud_hub_port_status(h->dev, port, &st, &ch) != 0) {
-                if (++h->fails[port - 1] >= 4) { /* хаб молчит: оставить как есть */ }
+                if (++h->fails[port - 1] == 1)
+                    kprintf(0, "[xhci] хаб %d порт %d: GET_STATUS ошибка\r\n",
+                            h->dev->address, port);
                 continue;
             }
             h->fails[port - 1] = 0;
@@ -3344,6 +3355,12 @@ static void ud_scan_hub(ud_hub_t *h) {
             if (ch & 0x0001) ud_hub_feature(h->dev, 0, UD_HUB_C_CONN, port);
             if (ch & 0x0010) ud_hub_feature(h->dev, 0, UD_HUB_C_RESET, port);
             ud_port_level(h, port, conn);
+            if (!conn && !h->children[port - 1] &&
+                ud_now_ms() >= h->next_try[port - 1]) {
+                /* порт обесточен (хаб мог сбросить питание) - подать снова */
+                ud_hub_feature(h->dev, 1, UD_HUB_PORT_POWER, port);
+                h->next_try[port - 1] = ud_now_ms() + 2000;
+            }
         }
     }
 }
