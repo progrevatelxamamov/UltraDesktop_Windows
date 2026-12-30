@@ -707,8 +707,12 @@ xhci_control(usbdev_t *const dev, const direction_t dir,
 	int i, transferred = 0;
 	const int n_stages = 2 + !!dalen;
 	for (i = 0; i < n_stages; ++i) {
+		/* Локальное отклонение от upstream: таймаут стадии control-
+		 * передачи 5 с морозил owner-поток xHCI (все HID) при LED
+		 * SET_REPORT в устройство, которое его не принимает. Для
+		 * control 500 мс - с запасом (SET ADDRESS по спецификации <=50 мс). */
 		const int ret = xhci_wait_for_transfer(xhci, dev->address, 1,
-						       USB_MAX_PROCESSING_TIME_US);
+						       (500 * 1000));
 		transferred += ret;
 		if (ret < 0) {
 			if (ret == USB_TIMEOUT) {
