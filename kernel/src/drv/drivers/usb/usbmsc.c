@@ -32,6 +32,7 @@
 #include <usb/usb.h>
 #include <usb/usbmsc.h>
 #include <usb/usbdisk.h>
+#include <stb.h> /* kprintf: локальная диагностика MSC */
 
 enum {
 	msc_subclass_rbc = 0x1,
@@ -611,6 +612,8 @@ usb_msc_init(usbdev_t *dev)
 	interface_descriptor_t *interface =
 		(interface_descriptor_t *) (((char *) cd) + cd->bLength);
 
+	kprintf(0, "[xhci] MSC слот %d: init, интерфейс sub %d prot %d\r\n", dev->address,
+		interface->bInterfaceSubClass, interface->bInterfaceProtocol);
 	usb_debug("  it uses %s command set\n",
 		msc_subclass_strings[interface->bInterfaceSubClass]);
 	usb_debug("  it uses %s protocol\n",
@@ -680,6 +683,8 @@ void usb_msc_force_init(usbdev_t *dev, u32 quirks)
 		MSC_INST(dev)->bulk_in->endpoint,
 		MSC_INST(dev)->bulk_out->endpoint);
 
+	kprintf(0, "[xhci] MSC слот %d: bulk in %02x out %02x\r\n", dev->address,
+		MSC_INST(dev)->bulk_in->endpoint, MSC_INST(dev)->bulk_out->endpoint);
 	/* Some sticks need a little more time to get ready after SET_CONFIG. */
 	udelay(50);
 
@@ -687,8 +692,13 @@ void usb_msc_force_init(usbdev_t *dev, u32 quirks)
 	usb_debug("  has %d luns\n", MSC_INST(dev)->num_luns);
 
 	/* Test if unit is ready (nothing to do if it isn't). */
-	if (usb_msc_test_unit_ready(dev) != USB_MSC_READY)
+	if (usb_msc_test_unit_ready(dev) != USB_MSC_READY) {
+		kprintf(0, "[xhci] MSC слот %d: устройство не готово (TUR), диск не создан\r\n",
+			dev->address);
 		return;
+	}
+	kprintf(0, "[xhci] MSC слот %d: готов, блоков %u по %u байт\r\n", dev->address,
+		MSC_INST(dev)->numblocks, MSC_INST(dev)->blocksize);
 
 	/* Create the disk. */
 	usb_msc_create_disk(dev);

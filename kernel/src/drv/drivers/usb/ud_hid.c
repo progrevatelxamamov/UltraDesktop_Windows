@@ -375,6 +375,7 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 	h->ep = ep;
 	h->iface_num = iface->num;
 	h->led_sent = 0xFF;
+	int hid_cls = -1; /* результат классификации по дескриптору (для лога) */
 
 	if (iface->sub == 1) {
 		/* bootable: пробуем boot-протокол */
@@ -388,20 +389,29 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 		 * (prot==0 у интерфейсов с sub==1, composite-мыши) - мышь
 		 * регистрировалась клавиатурой. Поля в boot-режиме не нужны. */
 		{
+			/* Размер адаптивно: обрезанный буфер = обрезанный дескриптор,
+			 * mouse-usage в хвосте parse мог не увидеть. */
 			int rlen = iface->hid_report_len;
 			if (rlen <= 0 || rlen > 4096) rlen = 256;
-			u8 *rdesc = (u8 *)malloc((size_t)rlen);
-			if (rdesc) {
+			for (int attempt = 0; attempt < 2 && hid_cls < 0; ++attempt) {
+				u8 *rdesc = (u8 *)malloc((size_t)rlen);
+				if (!rdesc) break;
 				int n = get_descriptor(dev,
 					       gen_bmRequestType(device_to_host, class_type, iface_recp),
 					       0x22, 0, rdesc, rlen);
 				if (n > 0 && ud_hid_parse_report_desc(h, rdesc, n) == 0) {
-					int cls = ud_hid_fields_mouse(h);
-					if (cls >= 0) h->mouse = cls;
+					hid_cls = ud_hid_fields_mouse(h);
 					ud_hid_free_fields(h);
 				}
 				free(rdesc);
+				if (n < rlen) break; /* дескриптор поместился целиком */
+				rlen = 1024;         /* буфер был полон: возможно, обрезан */
 			}
+			if (hid_cls >= 0)
+				h->mouse = hid_cls;
+			else if (iface->prot == 0 && ep->maxpacketsize >= 3 &&
+				 ep->maxpacketsize <= 5)
+				h->mouse = 1; /* последний резерв: boot-мыши шлют 3..5 байт, клавиатуры - 8 */
 		}
 		h->report_len = h->mouse ? 5 : 8;
 		if (ep->maxpacketsize > h->report_len) h->report_len = ep->maxpacketsize;
@@ -438,8 +448,8 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 			kprintf(0, "[xhci] HID слот %d: generic, полей %d, отчёт %d байт\r\n",
 				dev->address, h->nfields, h->report_len);
 			{
-				int cls = ud_hid_fields_mouse(h);
-				if (cls >= 0) h->mouse = cls;
+				hid_cls = ud_hid_fields_mouse(h);
+				if (hid_cls >= 0) h->mouse = hid_cls;
 			}
 			if (h->report_len < ep->maxpacketsize && ep->maxpacketsize <= 64)
 				h->report_len = ep->maxpacketsize;
@@ -469,9 +479,9 @@ create_queue:
 	h->alive = 1;
 	h->next = g_hids;
 	g_hids = h;
-	kprintf(0, "[xhci] HID слот %d: %s, %s, отчёт %d байт\r\n",
+	kprintf(0, "[xhci] HID слот %d: %s, %s, отчёт %d байт, sub %d prot %d cls %d\r\n",
 		dev->address, h->mouse ? "мышь" : "клавиатура",
-		h->boot ? "boot" : "generic", h->report_len);
+		h->boot ? "boot" : "generic", h->report_len, iface->sub, iface->prot, hid_cls);
 }
 
 static void ud_hid_destroy_for(usbdev_t *dev)
