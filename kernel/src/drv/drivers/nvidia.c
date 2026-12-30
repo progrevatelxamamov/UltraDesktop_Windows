@@ -167,7 +167,13 @@ bool nvidia_needs_gsp(uint16_t chipset)
 
 bool nvidia_driver_supports_chip(uint16_t chipset)
 {
-    return chipset >= 0x190 && chipset <= 0x19F;
+    /* GA10x (Ampere, напр. RTX 3050 Laptop GA107=0x177) и AD10x (Ada):
+       для обоих в osdata/firmware/nvidia есть booter/bootloader под
+       570.144. Раньше здесь стоял только Ada-диапазон, и GSP на Ampere
+       не запускался вообще ("старше RTX 40"). TU10x не поддерживаем -
+       прошивок под него в репозитории нет. */
+    return (chipset >= 0x172 && chipset <= 0x177) ||
+           (chipset >= 0x190 && chipset <= 0x19F);
 }
 
 #define NV_MAX_CARDS 8
