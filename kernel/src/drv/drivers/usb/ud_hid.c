@@ -329,6 +329,26 @@ static int ud_hid_walk_config(usbdev_t *dev, ud_iface_t *ifaces, int max_ifaces)
 	return n;
 }
 
+/* Класс устройства по полям разобранного report descriptor'а:
+ * 1 - мышь (есть Generic Desktop Mouse/X/Y), 0 - клавиатура (есть usage
+ * Keyboard и никакой мыши), -1 - не понять (тогда решает iface->prot). */
+static int ud_hid_fields_mouse(ud_hid_t *h)
+{
+	int mouse = 0, kbd = 0;
+	for (int i = 0; i < h->nfields; ++i) {
+		ud_hid_field_t *f = &h->fields[i];
+		for (int u = 0; u < f->count; ++u) {
+			uint16_t us = f->usages ? f->usages[u] : 0;
+			if (f->page != 0x01) continue;
+			if (us == 0x02 || us == 0x30 || us == 0x31) mouse = 1;
+			if (us == 0x06) kbd = 1;
+		}
+	}
+	if (mouse) return 1;
+	if (kbd) return 0;
+	return -1;
+}
+
 static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 {
 	endpoint_t *ep = NULL;
@@ -364,6 +384,25 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 		kprintf(0, "[xhci] HID слот %d: SET_PROTOCOL(boot) -> %d\r\n", dev->address, pr);
 		h->boot = 1;
 		h->mouse = (iface->prot == 2);
+		/* Класс уточняем по report descriptor'у: одним prot не угадать
+		 * (prot==0 у интерфейсов с sub==1, composite-мыши) - мышь
+		 * регистрировалась клавиатурой. Поля в boot-режиме не нужны. */
+		{
+			int rlen = iface->hid_report_len;
+			if (rlen <= 0 || rlen > 4096) rlen = 256;
+			u8 *rdesc = (u8 *)malloc((size_t)rlen);
+			if (rdesc) {
+				int n = get_descriptor(dev,
+					       gen_bmRequestType(device_to_host, class_type, iface_recp),
+					       0x22, 0, rdesc, rlen);
+				if (n > 0 && ud_hid_parse_report_desc(h, rdesc, n) == 0) {
+					int cls = ud_hid_fields_mouse(h);
+					if (cls >= 0) h->mouse = cls;
+					ud_hid_free_fields(h);
+				}
+				free(rdesc);
+			}
+		}
 		h->report_len = h->mouse ? 5 : 8;
 		if (ep->maxpacketsize > h->report_len) h->report_len = ep->maxpacketsize;
 	} else {
@@ -398,13 +437,9 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 			free(rdesc);
 			kprintf(0, "[xhci] HID слот %d: generic, полей %d, отчёт %d байт\r\n",
 				dev->address, h->nfields, h->report_len);
-			/* мышь, если есть оси X/Y */
-			for (int i = 0; i < h->nfields; ++i) {
-				ud_hid_field_t *f = &h->fields[i];
-				for (int u = 0; u < f->count; ++u) {
-					uint16_t us = f->usages ? f->usages[u] : 0;
-					if (f->page == 0x01 && (us == 0x30 || us == 0x31)) h->mouse = 1;
-				}
+			{
+				int cls = ud_hid_fields_mouse(h);
+				if (cls >= 0) h->mouse = cls;
 			}
 			if (h->report_len < ep->maxpacketsize && ep->maxpacketsize <= 64)
 				h->report_len = ep->maxpacketsize;
@@ -616,6 +651,7 @@ static void ud_hid_poll_one(ud_hid_t *h)
 static void ud_hid_leds_service(ud_hid_t *h)
 {
 	if (!h->led_dirty) return;
+	if (h->mouse) { h->led_dirty = 0; return; } /* мыши LED не шлём */
 	uint8_t leds = h->led_pending;
 	uint8_t v = 0;
 	if (leds & INOUT_MOD_NUMLOCK) v |= 0x01;
