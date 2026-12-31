@@ -554,22 +554,23 @@ static void gpu_layout(struct nvidia_card *card)
     path[k] = 0;
     uint64_t bl_size = 0;
     uint8_t *bl = nvidia_fw_load(path, &bl_size);
-    int gsp_fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
-    if (!bl || gsp_fd < 0) {
+    uint64_t gsp_size = 0;
+    uint8_t *gsp_buf = nvidia_fw_load("firmware/nvidia/gsp-570.144.bin",
+                                      &gsp_size);
+    if (!bl || !gsp_buf) {
         all_displays_kprint("  файлы прошивки не найдены на ESP\n\r");
         if (bl)
             free(bl);
+        if (gsp_buf)
+            free(gsp_buf);
         return;
     }
-    struct vfs_stat gst;
-    memset(&gst, 0, sizeof(gst));
     struct nvidia_riscv_info v = nvidia_parse_bootloader(bl, bl_size);
     struct nvidia_elf_section fw;
-    bool fw_ok = vfs_fstat(gsp_fd, &gst) == 0 &&
-                 nvidia_find_elf_section_fd(gsp_fd, gst.size, ".fwimage", &fw);
+    bool fw_ok = nvidia_find_elf_section(gsp_buf, gsp_size, ".fwimage", &fw);
+    free(gsp_buf);
     if (v.problem || !fw_ok) {
         all_displays_kprint("  файлы прошивки не разобрались\n\r");
-        vfs_close(gsp_fd);
         free(bl);
         return;
     }
@@ -578,7 +579,6 @@ static void gpu_layout(struct nvidia_card *card)
     uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
     if (fb_size < (1ull << 30)) {
         all_displays_kprint("  размер памяти не прочитан\n\r");
-        vfs_close(gsp_fd);
         free(bl);
         return;
     }
@@ -604,7 +604,6 @@ static void gpu_layout(struct nvidia_card *card)
                             now.wpr2_lo == l.frts.start ? "совпадает" : "НЕ совпадает");
     else
         all_displays_kprint("  WPR2 на карте ещё нет\n\r");
-    vfs_close(gsp_fd);
     free(bl);
 }
 
@@ -640,9 +639,8 @@ static void gpu_save_gsp_logs(void)
 static void gpu_gsp(struct nvidia_card *card, bool go)
 {
     if (!go) {
-        int fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
-        if (fd >= 0)
-            vfs_close(fd);
+        if (nvidia_fw_present("firmware/nvidia/gsp-570.144.bin"))
+            ;
         all_displays_kprint("  запуск: gpu gsp yes\n\r");
         return;
     }

@@ -117,6 +117,42 @@ int boot_framebuffer_count(void) {
     return (int)framebuffer_request.response->framebuffer_count;
 }
 
+/* Limine-модуль по суффиксу пути или module_string; данные уже в ОЗУ.
+   Нужно загрузчику прошивки NVIDIA (модули boot():/firmware/nvidia/...):
+   не зависит от смонтированного корня VFS. */
+static bool limine_suffix_match(const char *s, const char *suffix)
+{
+    size_t sl = 0, pl = 0;
+    if (!s || !suffix)
+        return false;
+    while (s[sl])
+        ++sl;
+    while (suffix[pl])
+        ++pl;
+    if (pl == 0 || sl < pl)
+        return false;
+    return __builtin_memcmp(s + sl - pl, suffix, pl) == 0;
+}
+
+const void *boot_module_find(const char *suffix, uint64_t *size_out)
+{
+    if (!module_request.response)
+        return NULL;
+    uint64_t n = module_request.response->module_count;
+    for (uint64_t i = 0; i < n; ++i) {
+        struct limine_file *f = module_request.response->modules[i];
+        if (!f)
+            continue;
+        if (limine_suffix_match(f->path, suffix) ||
+            limine_suffix_match(f->string, suffix)) {
+            if (size_out)
+                *size_out = f->size;
+            return f->address;
+        }
+    }
+    return NULL;
+}
+
 // Finally, define the start and end markers for the Limine requests.
 // These can also be moved anywhere, to any .c file, as seen fit.
 

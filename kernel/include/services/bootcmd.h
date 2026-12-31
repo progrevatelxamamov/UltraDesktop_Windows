@@ -32,5 +32,7 @@ bool bootcmd_is_root_partition(disk_t *disk, struct part_entry *e);
 void bootcmd_set_root_mounted(bool mounted);
 bool bootcmd_root_mounted(void);
 const char *bootcmd_cmdline(void);
+/* Limine-модуль по суффиксу пути/string, данные уже в ОЗУ */
+const void *boot_module_find(const char *suffix, uint64_t *size_out);
 
 #endif

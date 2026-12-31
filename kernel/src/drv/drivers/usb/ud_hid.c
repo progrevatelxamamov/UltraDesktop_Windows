@@ -27,6 +27,22 @@ static int ud_ctrl(usbdev_t *dev, u8 reqtype, u8 req, u16 value, u16 index,
 					(u8 *)data);
 }
 
+/* GET_DESCRIPTOR(report) с настоящим wIndex = номер интерфейса.
+   get_descriptor() из libpayload жёстко ставит wIndex=0: для iface 0 это
+   безразлично, а на composite (клавиатура+мышь) фетчится чужой
+   дескриптор - мышь классифицировалась клавиатурой. */
+static int ud_hid_report_desc(usbdev_t *dev, int iface_num, u8 *buf, int len)
+{
+	for (int t = 0; t < 3; ++t) {
+		int n = ud_ctrl(dev,
+				gen_bmRequestType(device_to_host, class_type, iface_recp),
+				0x22, (3 << 8) | 0, (u16)iface_num, (u16)len, buf);
+		if (n > 0)
+			return n;
+	}
+	return -1;
+}
+
 static uint16_t ud_hid_keycode(uint16_t u)
 {
 	static const uint16_t letters[26] = {
@@ -302,7 +318,7 @@ static int ud_hid_walk_config(usbdev_t *dev, ud_iface_t *ifaces, int max_ifaces)
 		if (off + dlen > total) dlen = total - off;
 		if (dtype == 4 && dlen >= 9) {          /* interface */
 			cur = NULL;
-			if (cfg[off + 4] == 3) {        /* HID class */
+			if (cfg[off + 5] == 3) {        /* bInterfaceClass == HID (off+4 - это bNumEndpoints!) */
 				int num = cfg[off + 2];
 				int dup = 0;
 				for (int i = 0; i < n; ++i)
@@ -311,8 +327,8 @@ static int ud_hid_walk_config(usbdev_t *dev, ud_iface_t *ifaces, int max_ifaces)
 					cur = &ifaces[n++];
 					memset(cur, 0, sizeof(*cur));
 					cur->num = num;
-					cur->sub = cfg[off + 5];
-					cur->prot = cfg[off + 6];
+					cur->sub = cfg[off + 6];
+					cur->prot = cfg[off + 7];
 					cur->ep_first = ep_idx;
 					cur->ep_count = 0;
 				}
@@ -394,17 +410,19 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 			for (int attempt = 0; attempt < 2 && hid_cls < 0; ++attempt) {
 				u8 *rdesc = (u8 *)malloc((size_t)rlen);
 				if (!rdesc) break;
-				int n = get_descriptor(dev,
-					       gen_bmRequestType(device_to_host, class_type, iface_recp),
-					       0x22, 0, rdesc, rlen);
+				int n = ud_hid_report_desc(dev, iface->num, rdesc, rlen);
 				if (n > 0 && ud_hid_parse_report_desc(h, rdesc, n) == 0) {
 					hid_cls = ud_hid_fields_mouse(h);
 					ud_hid_free_fields(h);
 				}
+				kprintf(0, "[xhci] HID слот %d: report descriptor -> %d байт\r\n",
+					dev->address, n);
 				free(rdesc);
 				if (n < rlen) break; /* дескриптор поместился целиком */
 				rlen = 1024;         /* буфер был полон: возможно, обрезан */
 			}
+			kprintf(0, "[xhci] HID слот %d: boot-классификация по дескриптору cls=%d\r\n",
+				dev->address, hid_cls);
 			if (hid_cls >= 0)
 				h->mouse = hid_cls;
 			else if (iface->prot == 0 && ep->maxpacketsize >= 3 &&
@@ -424,9 +442,7 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 		if (rlen <= 0 || rlen > 4096) rlen = 256;
 		u8 *rdesc = (u8 *)malloc((size_t)rlen);
 		if (!rdesc) { free(h); return; }
-		int n = get_descriptor(dev,
-				       gen_bmRequestType(device_to_host, class_type, iface_recp),
-				       0x22, 0, rdesc, rlen);
+		int n = ud_hid_report_desc(dev, iface->num, rdesc, rlen);
 		kprintf(0, "[xhci] HID слот %d: report descriptor -> %d байт (запрошено %d)\r\n",
 			dev->address, n, rlen);
 		if (n <= 0) {
@@ -700,6 +716,8 @@ void usb_hid_init(usbdev_t *dev)
 {
 	ud_iface_t ifaces[8];
 	int n = ud_hid_walk_config(dev, ifaces, 8);
+	kprintf(0, "[xhci] HID слот %d: HID-интерфейсов в конфиге: %d\r\n",
+		dev->address, n);
 	if (n == 0) {
 		/* диспетч по классу сказал HID, а интерфейсов не видно:
 		   фолбэк - первый interrupt IN как boot-клавиатура */

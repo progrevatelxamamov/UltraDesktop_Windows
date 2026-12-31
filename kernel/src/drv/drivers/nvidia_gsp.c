@@ -793,33 +793,18 @@ static uint64_t nv_scatter_page_phys(const struct nv_scatter *s, uint64_t page)
            (page % NV_IMG_BLOCK_PAGES) * NV_GSP_PAGE;
 }
 
-static bool nv_scatter_copy_from_fd(struct nv_scatter *s, int fd,
-                                    uint64_t off, uint64_t size)
+static bool nv_scatter_copy_from_buf(struct nv_scatter *s,
+                                     const uint8_t *src, uint64_t size)
 {
-    uint8_t *bounce = (uint8_t *)malloc(65536);
-    if (!bounce)
-        return false;
     uint64_t done = 0;
-    bool ok = true;
     while (done < size) {
-        uint32_t want = (size - done) > 65536 ? 65536 : (uint32_t)(size - done);
-        if (!nvidia_fw_read_at(fd, off + done, bounce, want)) {
-            ok = false;
-            break;
-        }
-        uint32_t copied = 0;
-        while (copied < want) {
-            uint64_t at = done + copied;
-            uint64_t block_bytes = (uint64_t)NV_IMG_BLOCK_PAGES * PAGE_SIZE;
-            uint32_t room = (uint32_t)(block_bytes - (at % block_bytes));
-            uint32_t n = want - copied < room ? want - copied : room;
-            memcpy(nv_scatter_ptr(s, at), bounce + copied, n);
-            copied += n;
-        }
-        done += want;
+        uint64_t block_bytes = (uint64_t)NV_IMG_BLOCK_PAGES * PAGE_SIZE;
+        uint64_t room = block_bytes - (done % block_bytes);
+        uint64_t n = (size - done) < room ? (size - done) : room;
+        memcpy(nv_scatter_ptr(s, done), src + done, (size_t)n);
+        done += n;
     }
-    free(bounce);
-    return ok;
+    return true;
 }
 
 static bool nv_alloc_shared(void)
@@ -854,12 +839,12 @@ static void nv_build_shared(void)
                    NV_RMARGS_SIZE);
 }
 
-static const char *nv_prepare_image(int gsp_fd, uint64_t gsp_size)
+static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
 {
     struct nvidia_elf_section image, sig;
-    if (!nvidia_find_elf_section_fd(gsp_fd, gsp_size, ".fwimage", &image) ||
-        !nvidia_find_elf_section_fd(gsp_fd, gsp_size, ".fwsignature_ad10x",
-                                    &sig))
+    if (!nvidia_find_elf_section(gsp, gsp_size, ".fwimage", &image) ||
+        !nvidia_find_elf_section(gsp, gsp_size, ".fwsignature_ad10x",
+                                 &sig))
         return "в файле GSP нет образа или подписи";
     struct nvidia_radix3_sizes r = nvidia_radix3_sizes(image.size);
     if (!nv_scatter_alloc(&nv_g.image, image.size))
@@ -871,10 +856,9 @@ static const char *nv_prepare_image(int gsp_fd, uint64_t gsp_size)
     if (!nv_g.signature.ptr || !nv_g.level2.ptr || !nv_g.level1.ptr ||
         !nv_g.level0.ptr)
         return "нет памяти под образ GSP";
-    if (!nvidia_fw_read_at(gsp_fd, sig.offset, nv_g.signature.ptr, sig.size))
-        return "подпись GSP не прочиталась";
+    memcpy(nv_g.signature.ptr, gsp + sig.offset, (size_t)sig.size);
     nv_g.signature_size = sig.size;
-    if (!nv_scatter_copy_from_fd(&nv_g.image, gsp_fd, image.offset, image.size))
+    if (!nv_scatter_copy_from_buf(&nv_g.image, gsp + image.offset, image.size))
         return "образ GSP не прочитался";
     uint64_t *l2 = (uint64_t *)nv_g.level2.ptr;
     for (uint64_t i = 0; i < r.data_pages; ++i)
@@ -1368,7 +1352,7 @@ static const char *nv_boot_steps(const struct nvidia_card *card,
     return nv_ask_name(card, r, log);
 }
 
-const char *nvidia_gsp_prepare(const struct nvidia_card *card, int gsp_fd,
+const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gsp_buf,
                                uint64_t gsp_size, const uint8_t *booter,
                                uint64_t booter_size,
                                const uint8_t *bootloader,
@@ -1381,7 +1365,7 @@ const char *nvidia_gsp_prepare(const struct nvidia_card *card, int gsp_fd,
     if (!nv_alloc_shared())
         return "нет памяти под очереди GSP";
     nv_build_shared();
-    const char *err = nv_prepare_image(gsp_fd, gsp_size);
+    const char *err = nv_prepare_image(gsp_buf, gsp_size);
     if (err)
         return err;
     err = nv_prepare_booter(card, booter, booter_size);

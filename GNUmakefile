@@ -16,8 +16,9 @@ override QEMU_UEFI_FLAGS := \
 
 override IMAGE_NAME := template
 
-# User controllable size of the HDD image, in MiB.
-HDD_SIZE := 64
+# User controllable size of the HDD image, in MiB. 512 like the .img
+# default: the ESP carries the NVIDIA firmware (limine modules) too.
+HDD_SIZE := 512
 
 # Internal HDD geometry that should not be changed by the user. Older mtools
 # require one; 64 heads of 32 sectors make a cylinder exactly 1 MiB in size.
@@ -155,6 +156,7 @@ $(IMAGE_NAME).iso: limine-binary/limine kernel
 	cp -v limine-binary/BOOTX64.EFI iso_root/EFI/BOOT/
 	cp -v limine-binary/BOOTIA32.EFI iso_root/EFI/BOOT/
 	cp -r -v bootimage/* iso_root/
+	cp -r -v osdata/firmware iso_root/
 	xorriso -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
 		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
 		-apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
@@ -175,6 +177,7 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) bootimage/* ::/; fi
+	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) osdata/* ::/; fi
 
 # Default disk image: same ESP layout as .hdd, plus bootimage/ and osdata/
 # copied onto the FAT partition. bootimage/ carries the Limine modules from
