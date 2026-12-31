@@ -219,6 +219,8 @@ struct nvidia_booter_info {
     uint32_t fuse_version;
     uint32_t engine_mask;
     uint32_t ucode_id;
+    uint32_t nmem_offset;
+    uint32_t nmem_size;
     uint32_t imem_offset;
     uint32_t imem_size;
     uint32_t dmem_offset;
@@ -266,6 +268,9 @@ struct nvidia_falcon {
 
 struct nvidia_falcon_load {
     uint64_t phys;
+    uint32_t nmem_src;
+    uint32_t nmem_dst;
+    uint32_t nmem_size;
     uint32_t imem_src;
     uint32_t imem_dst;
     uint32_t imem_size;

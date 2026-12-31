@@ -85,6 +85,8 @@ struct nvidia_booter_info nvidia_parse_booter(const uint8_t *d, uint64_t len)
     const uint8_t *load = d + load_at;
     o.dmem_offset = nv_rd32(load + 8);
     o.dmem_size = nv_rd32(load + 12);
+    o.nmem_offset = nv_rd32(load);
+    o.nmem_size = nv_rd32(load + 4);
     o.imem_offset = nv_rd32(load + 20);
     o.imem_size = nv_rd32(load + 24);
     if (o.patch_location < o.dmem_offset) {
@@ -92,7 +94,9 @@ struct nvidia_booter_info nvidia_parse_booter(const uint8_t *d, uint64_t len)
         return o;
     }
     o.pkc_data_offset = o.patch_location - o.dmem_offset;
-    if (!nv_fits(o.data_size, o.imem_offset, o.imem_size) ||
+    /* imem_offset - адрес в IMEM, не смещение в файле: код app лежит в
+       файле сразу за nmem (смещение nmem_size), как в nouveau. */
+    if (!nv_fits(o.data_size, 0, o.nmem_size + o.imem_size) ||
         !nv_fits(o.data_size, o.dmem_offset, o.dmem_size) ||
         !nv_fits(o.data_size, o.patch_location, o.signature_size)) {
         o.problem = "код за концом данных";

@@ -176,12 +176,18 @@ void nvidia_falcon_dma_reset(const struct nvidia_falcon *f)
 bool nvidia_falcon_load(const struct nvidia_falcon *f,
                         const struct nvidia_falcon_load *l)
 {
-    if ((l->phys | (l->phys + l->dmem_src)) & (NV_DMA_BLOCK - 1))
+    if ((l->phys | (l->phys + l->nmem_src) | (l->phys + l->imem_src) |
+         (l->phys + l->dmem_src)) & (NV_DMA_BLOCK - 1))
         return false;
     nvidia_falcon_dma_reset(f);
     nv_wr(f, NV_F_FBIF_TRANSCFG,
           (nv_rd(f, NV_F_FBIF_TRANSCFG) & ~NV_TRANSCFG_MASK) |
               NV_TRANSCFG_SYSMEM_PHYS);
+    /* Код ОС (nmem) - не secure, app-код (imem) - secure. */
+    if (l->nmem_size &&
+        !nv_dma_copy(f, l->phys, l->nmem_src, l->nmem_dst, l->nmem_size,
+                     NV_DMA_SIZE_256 | NV_DMA_IMEM))
+        return false;
     if (!nv_dma_copy(f, l->phys, l->imem_src, l->imem_dst, l->imem_size,
                      NV_DMA_SIZE_256 | NV_DMA_IMEM | NV_DMA_SECURE))
         return false;
