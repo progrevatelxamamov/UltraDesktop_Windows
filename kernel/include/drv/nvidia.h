@@ -256,6 +256,7 @@ bool nvidia_find_elf_section_fd(int fd, uint64_t len, const char *name,
                                 struct nvidia_elf_section *out);
 int nvidia_fw_open(const char *relpath);
 uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out);
+bool nvidia_fw_present(const char *relpath);
 
 struct nvidia_falcon {
     uint64_t bar0;
@@ -517,7 +518,7 @@ struct nvidia_ce_test {
     uint32_t ce_mbs;
 };
 
-const char *nvidia_gsp_prepare(const struct nvidia_card *card, int gsp_fd,
+const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gsp_buf,
                                uint64_t gsp_size, const uint8_t *booter,
                                uint64_t booter_size,
                                const uint8_t *bootloader,

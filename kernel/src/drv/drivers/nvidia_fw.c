@@ -352,10 +352,38 @@ int nvidia_fw_open(const char *relpath)
     return -1;
 }
 
+bool nvidia_fw_present(const char *relpath)
+{
+    uint64_t sz = 0;
+    if (boot_module_find(relpath, &sz) && sz)
+        return true;
+    int fd = nvidia_fw_open(relpath);
+    if (fd >= 0) {
+        vfs_close(fd);
+        return true;
+    }
+    return false;
+}
+
 uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out)
 {
     if (size_out)
         *size_out = 0;
+    /* Limine-модуль: прошивка уже в ОЗУ (boot():/firmware/nvidia/...),
+       VFS и корень не нужны; VFS-пути ниже - фолбэк. */
+    uint64_t msize = 0;
+    const uint8_t *mdata = boot_module_find(relpath, &msize);
+    if (mdata && msize && msize <= (64ull << 20)) {
+        uint8_t *mbuf = (uint8_t *)malloc((size_t)msize);
+        if (mbuf) {
+            memcpy(mbuf, mdata, (size_t)msize);
+            if (size_out)
+                *size_out = msize;
+            kprintf(0, "[nvidia] прошивка %s из limine-модуля: %llu байт\r\n",
+                    relpath, (unsigned long long)msize);
+            return mbuf;
+        }
+    }
     int fd = nvidia_fw_open(relpath);
     if (fd < 0)
         return NULL;

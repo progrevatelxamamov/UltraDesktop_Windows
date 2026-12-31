@@ -679,19 +679,13 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
         }
     }
 
-    int gsp_fd = nvidia_fw_open("firmware/nvidia/gsp-570.144.bin");
-    if (gsp_fd < 0) {
+    uint64_t gsp_size = 0;
+    uint8_t *gsp_buf = nvidia_fw_load("firmware/nvidia/gsp-570.144.bin",
+                                      &gsp_size);
+    if (!gsp_buf) {
         free(bufs[0]);
         free(bufs[1]);
         return "Прошивка не готова: нет gsp-570.144.bin";
-    }
-    struct vfs_stat gst;
-    memset(&gst, 0, sizeof(gst));
-    if (vfs_fstat(gsp_fd, &gst) != 0) {
-        vfs_close(gsp_fd);
-        free(bufs[0]);
-        free(bufs[1]);
-        return "gsp-570.144.bin не читается";
     }
 
     struct nvidia_state_regs regs = nvidia_read_state_regs(card);
@@ -700,9 +694,9 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
     struct nvidia_riscv_info rv =
         nvidia_parse_bootloader(bufs[1], sizes[1]);
     struct nvidia_elf_section fw;
-    bool fw_ok = nvidia_find_elf_section_fd(gsp_fd, gst.size, ".fwimage", &fw);
+    bool fw_ok = nvidia_find_elf_section(gsp_buf, gsp_size, ".fwimage", &fw);
     if (rv.problem || !fw_ok || fb_size < (1ull << 30)) {
-        vfs_close(gsp_fd);
+        free(gsp_buf);
         free(bufs[0]);
         free(bufs[1]);
         return "файлы или память карты не разобрались";
@@ -711,10 +705,10 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
         nvidia_compute_fb_layout(fb_size,
                                  nvidia_vga_workspace_base(fb_size, &s),
                                  rv.data_size, fw.size);
-    const char *problem = nvidia_gsp_prepare(card, gsp_fd, gst.size, bufs[0],
+    const char *problem = nvidia_gsp_prepare(card, gsp_buf, gsp_size, bufs[0],
                                              sizes[0], bufs[1], sizes[1],
                                              &layout);
-    vfs_close(gsp_fd);
+    free(gsp_buf);
     free(bufs[0]);
     free(bufs[1]);
     if (problem)

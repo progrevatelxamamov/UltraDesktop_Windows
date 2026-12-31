@@ -30,6 +30,7 @@
 
 #include <inttypes.h>
 #include <libpayload-config.h>
+#include <stb.h> /* kprintf: видимая диагностика probe (локальное отклонение) */
 #include <usb/usb.h>
 
 #define DR_DESC gen_bmRequestType(device_to_host, standard_type, dev_recp)
@@ -386,6 +387,7 @@ generic_set_address(hci_t *controller, usb_speed speed,
 	if (get_descriptor(dev, DR_DESC, DT_DEV, 0, buf, sizeof(buf))
 			!= sizeof(buf)) {
 		usb_debug("first get_descriptor(DT_DEV) failed\n");
+		kprintf(0, "[xhci] слот %d: короткий GET_DESCRIPTOR(device) не прошёл\r\n", adr);
 		usb_detach_device(controller, adr);
 		return NULL;
 	}
@@ -409,6 +411,7 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 			dev->descriptor, sizeof(*dev->descriptor))
 			!= sizeof(*dev->descriptor)) {
 		usb_debug("get_descriptor(DT_DEV) failed\n");
+		kprintf(0, "[xhci] слот %d: GET_DESCRIPTOR(device) не прошёл\r\n", dev->address);
 		usb_detach_device(controller, dev->address);
 		return -1;
 	}
@@ -420,6 +423,9 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 	dev->quirks = usb_quirk_check(dev->descriptor->idVendor,
 				      dev->descriptor->idProduct);
 
+	kprintf(0, "[xhci] слот %d: устройство %04x:%04x, класс %02x\r\n",
+		dev->address, dev->descriptor->idVendor,
+		dev->descriptor->idProduct, dev->descriptor->bDeviceClass);
 	usb_debug("device has %d configurations\n",
 		   dev->descriptor->bNumConfigurations);
 	if (dev->descriptor->bNumConfigurations == 0) {
@@ -433,6 +439,7 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 	if (get_descriptor(dev, DR_DESC, DT_CFG, 0, buf, sizeof(buf))
 			!= sizeof(buf)) {
 		usb_debug("first get_descriptor(DT_CFG) failed\n");
+		kprintf(0, "[xhci] слот %d: короткий GET_DESCRIPTOR(config) не прошёл\r\n", dev->address);
 		usb_detach_device(controller, dev->address);
 		return -1;
 	}
@@ -442,18 +449,21 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 	dev->configuration = malloc(buf[1]);
 	if (!dev->configuration) {
 		usb_debug("could not allocate %d bytes for DT_CFG\n", buf[1]);
+		kprintf(0, "[xhci] слот %d: нет памяти под конфиг (%d байт)\r\n", dev->address, buf[1]);
 		usb_detach_device(controller, dev->address);
 		return -1;
 	}
 	if (get_descriptor(dev, DR_DESC, DT_CFG, 0, dev->configuration,
 			    buf[1]) != buf[1]) {
 		usb_debug("get_descriptor(DT_CFG) failed\n");
+		kprintf(0, "[xhci] слот %d: GET_DESCRIPTOR(config, %d байт) не прошёл\r\n", dev->address, buf[1]);
 		usb_detach_device(controller, dev->address);
 		return -1;
 	}
 	configuration_descriptor_t *cd = dev->configuration;
 	if (cd->wTotalLength != buf[1]) {
 		usb_debug("configuration descriptor size changed, aborting\n");
+		kprintf(0, "[xhci] слот %d: размер конфига изменился: %d -> %d\r\n", dev->address, buf[1], cd->wTotalLength);
 		usb_detach_device(controller, dev->address);
 		return -1;
 	}
@@ -533,9 +543,25 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 						    desc->bInterval);
 	}
 
-	if ((controller->finish_device_config &&
-			controller->finish_device_config(dev)) ||
-			set_configuration(dev) < 0) {
+	/* Локальное отклонение от upstream: диагностика стадий probe.
+	 * finish_device_config (xHCI: Configure Endpoints) и SET_CONFIGURATION
+	 * раньше были видны только в usb_debug (в релизе молчит) - флешка
+	 * умирала бесследно на одной из стадий. */
+	{
+		int frc = 0;
+		if (controller->finish_device_config)
+			frc = controller->finish_device_config(dev);
+		if (frc) {
+			kprintf(0, "[xhci] слот %d: finish_device_config -> %d\r\n",
+				dev->address, frc);
+			usb_debug("Could not finalize device configuration\n");
+			usb_detach_device(controller, dev->address);
+			return -1;
+		}
+	}
+	if (set_configuration(dev) < 0) {
+		kprintf(0, "[xhci] слот %d: SET_CONFIGURATION не принят\r\n",
+			dev->address);
 		usb_debug("Could not finalize device configuration\n");
 		usb_detach_device(controller, dev->address);
 		return -1;
@@ -632,6 +658,8 @@ set_address(hci_t *controller, usb_speed speed, int hubport, int hubaddr)
 		usb_debug("unsupported class %x\n", class);
 		break;
 	}
+	kprintf(0, "[xhci] слот %d: probe пройден, класс %02x (первый iface %02x)\r\n",
+		dev->address, class, intf->bInterfaceClass);
 	dev->init = usb_generic_init;
 	return dev->address;
 }
@@ -674,8 +702,12 @@ usb_attach_device(hci_t *controller, int hubaddress, int port, usb_speed speed)
 	if (newdev == -1)
 		return -1;
 	usbdev_t *newdev_t = controller->devices[newdev];
+	kprintf(0, "[xhci] слот %d подключён (hub %d порт %d): init класс-драйвера...\r\n",
+		newdev, hubaddress, port);
 	// determine responsible driver - current done in set_address
 	newdev_t->init(newdev_t);
+	kprintf(0, "[xhci] слот %d: init завершён, устройство %s\r\n", newdev,
+		controller->devices[newdev] ? "на месте" : "ОТКРЕПЛЕНО в init");
 	/* init() may have called usb_detach_device() yet, so check */
 	return controller->devices[newdev] ? newdev : -1;
 }
