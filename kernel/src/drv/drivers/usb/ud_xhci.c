@@ -39,6 +39,19 @@ static int ud_msc_disk_rw(disk_t *disk, uint64_t lba, uint32_t count,
 	ud_msc_t *m = (ud_msc_t *)disk->priv;
 	if (!m || !m->dev || m->dead) return -1;
 	if (count == 0) return 0;
+	/* Контекст самого владельца xHCI (usb_poll -> usbdisk_create ->
+	 * disk_register -> notify -> automount читает диск): mailbox
+	 * обслуживает владелец, ждать себя - дедлок всего USB (HID вставал,
+	 * ls /dev вис). Выполняем напрямую, как ud_msc_service. */
+	if (ud_osl_is_owner()) {
+		if (!m->inst || m->inst->ready != USB_MSC_READY ||
+		    lba + count > 0x7fffffffULL)
+			return -1;
+		return readwrite_blocks(m->dev, (int)lba, (int)count,
+				     write ? cbw_direction_data_out
+					       : cbw_direction_data_in,
+				     (u8 *)buf) == 0 ? 0 : -1;
+	}
 	/* один запрос за раз: 0 -> занят полями (3) -> pending (1) -> done (2) */
 	for (;;) {
 		if (m->dead) return -1;
