@@ -320,11 +320,23 @@ uint32_t nvidia_read_gsp_fuse(const struct nvidia_card *card, uint8_t ucode_id)
     return nv_reg_at(card->bar0, 0x8241C0 + (uint32_t)(ucode_id - 1) * 4);
 }
 
-uint32_t nvidia_read_sec2_fuse(const struct nvidia_card *card, uint8_t ucode_id)
+/* Регистр fuse-версии подписи по движку (как в nouveau ga100_flcn_fw_signature):
+   0x1 - 0x824140, 0x4 - 0x824100, 0x400 (SEC2/GSP) - 0x8241C0. */
+uint32_t nvidia_read_engine_fuse(const struct nvidia_card *card,
+                                 uint32_t engine_id, uint8_t ucode_id)
 {
     if (!card || !card->mmio_ok || !ucode_id || ucode_id > 16)
         return 0xFFFFFFFFu;
-    return nv_reg_at(card->bar0, 0x824140 + (uint32_t)(ucode_id - 1) * 4);
+    uint32_t base = 0;
+    if (engine_id & 0x1)
+        base = 0x824140u;
+    else if (engine_id & 0x4)
+        base = 0x824100u;
+    else if (engine_id & 0x400)
+        base = 0x8241C0u;
+    else
+        return 0xFFFFFFFFu;
+    return nv_reg_at(card->bar0, base + (uint32_t)(ucode_id - 1) * 4);
 }
 
 uint32_t nvidia_read_vbios(const struct nvidia_card *card, uint8_t *buf,
