@@ -113,7 +113,7 @@
 
 
 
-#define FF_USE_LFN		0
+#define FF_USE_LFN		1
 #define FF_MAX_LFN		255
  \
 \

@@ -323,8 +323,10 @@ static int ext4_lookup(struct vfs_inode *dir, struct vfs_dentry *dentry)
     uint32_t ino = 0;
     struct ext4_inode raw;
     int rc = ext4_raw_inode_fill(path, &ino, &raw);
-    if (rc == ENOENT)
+    if (rc == ENOENT) {
+        kprintf(0, "[ext4] lookup %s: not found\n\r", path);
         return 0;
+    }
     if (rc)
         return neg(rc);
     dentry->d_inode = make_inode(sb, path, ino, &raw);

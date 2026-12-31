@@ -255,8 +255,10 @@ static int fat_lookup(struct vfs_inode *dir, struct vfs_dentry *dentry)
         return err;
     FILINFO fno;
     FRESULT fr = f_stat(path, &fno);
-    if (fr == FR_NO_FILE || fr == FR_NO_PATH)
+    if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
+        kprintf(0, "[fat] lookup %s: not found (%d)\n\r", path, (int)fr);
         return 0;
+    }
     if (fr)
         return fr_to_errno(fr);
     dentry->d_inode = make_inode(sb, path, &fno);
