@@ -674,7 +674,7 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
         bufs[i] = nvidia_fw_load(relpath, &sizes[i]);
         if (!bufs[i]) {
             if (bufs[0])
-                free(bufs[0]);
+                nvidia_fw_free(bufs[0]);
             return "Прошивка не готова: нужны файлы в firmware/nvidia";
         }
     }
@@ -683,8 +683,8 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
     uint8_t *gsp_buf = nvidia_fw_load("firmware/nvidia/gsp-570.144.bin",
                                       &gsp_size);
     if (!gsp_buf) {
-        free(bufs[0]);
-        free(bufs[1]);
+        nvidia_fw_free(bufs[0]);
+        nvidia_fw_free(bufs[1]);
         return "Прошивка не готова: нет gsp-570.144.bin";
     }
 
@@ -696,9 +696,9 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
     struct nvidia_elf_section fw;
     bool fw_ok = nvidia_find_elf_section(gsp_buf, gsp_size, ".fwimage", &fw);
     if (rv.problem || !fw_ok || fb_size < (1ull << 30)) {
-        free(gsp_buf);
-        free(bufs[0]);
-        free(bufs[1]);
+        nvidia_fw_free(gsp_buf);
+        nvidia_fw_free(bufs[0]);
+        nvidia_fw_free(bufs[1]);
         return "файлы или память карты не разобрались";
     }
     struct nvidia_fb_layout layout =
@@ -708,9 +708,9 @@ const char *nvidia_gsp_bring_up(const struct nvidia_card *card,
     const char *problem = nvidia_gsp_prepare(card, gsp_buf, gsp_size, bufs[0],
                                              sizes[0], bufs[1], sizes[1],
                                              &layout);
-    free(gsp_buf);
-    free(bufs[0]);
-    free(bufs[1]);
+    nvidia_fw_free(gsp_buf);
+    nvidia_fw_free(bufs[0]);
+    nvidia_fw_free(bufs[1]);
     if (problem)
         return problem;
 

@@ -153,6 +153,19 @@ const void *boot_module_find(const char *suffix, uint64_t *size_out)
     return NULL;
 }
 
+bool boot_is_module_base(const void *p)
+{
+    if (!p || !module_request.response)
+        return false;
+    uint64_t n = module_request.response->module_count;
+    for (uint64_t i = 0; i < n; ++i) {
+        struct limine_file *f = module_request.response->modules[i];
+        if (f && f->address == p)
+            return true;
+    }
+    return false;
+}
+
 // Finally, define the start and end markers for the Limine requests.
 // These can also be moved anywhere, to any .c file, as seen fit.
 

@@ -257,6 +257,7 @@ bool nvidia_find_elf_section_fd(int fd, uint64_t len, const char *name,
 int nvidia_fw_open(const char *relpath);
 uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out);
 bool nvidia_fw_present(const char *relpath);
+void nvidia_fw_free(uint8_t *p);
 
 struct nvidia_falcon {
     uint64_t bar0;

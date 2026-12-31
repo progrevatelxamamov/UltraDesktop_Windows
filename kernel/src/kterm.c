@@ -560,18 +560,18 @@ static void gpu_layout(struct nvidia_card *card)
     if (!bl || !gsp_buf) {
         all_displays_kprint("  файлы прошивки не найдены на ESP\n\r");
         if (bl)
-            free(bl);
+            nvidia_fw_free(bl);
         if (gsp_buf)
-            free(gsp_buf);
+            nvidia_fw_free(gsp_buf);
         return;
     }
     struct nvidia_riscv_info v = nvidia_parse_bootloader(bl, bl_size);
     struct nvidia_elf_section fw;
     bool fw_ok = nvidia_find_elf_section(gsp_buf, gsp_size, ".fwimage", &fw);
-    free(gsp_buf);
+    nvidia_fw_free(gsp_buf);
     if (v.problem || !fw_ok) {
         all_displays_kprint("  файлы прошивки не разобрались\n\r");
-        free(bl);
+        nvidia_fw_free(bl);
         return;
     }
     struct nvidia_state_regs regs = nvidia_read_state_regs(card);
@@ -579,7 +579,7 @@ static void gpu_layout(struct nvidia_card *card)
     uint64_t fb_size = nvidia_usable_fb_bytes(card->chip.chipset, &s);
     if (fb_size < (1ull << 30)) {
         all_displays_kprint("  размер памяти не прочитан\n\r");
-        free(bl);
+        nvidia_fw_free(bl);
         return;
     }
     struct nvidia_fb_layout l = nvidia_compute_fb_layout(
@@ -604,7 +604,7 @@ static void gpu_layout(struct nvidia_card *card)
                             now.wpr2_lo == l.frts.start ? "совпадает" : "НЕ совпадает");
     else
         all_displays_kprint("  WPR2 на карте ещё нет\n\r");
-    free(bl);
+    nvidia_fw_free(bl);
 }
 
 static void gpu_save_log_file(const char *path, const uint8_t *data, uint64_t size)
