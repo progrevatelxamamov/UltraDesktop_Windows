@@ -844,17 +844,18 @@ static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
     return NULL;
 }
 
-static const char *nv_prepare_booter(const struct nvidia_card *card,
-                                     const uint8_t *booter, uint64_t booter_size)
+static const char *nv_prepare_booter(const uint8_t *booter,
+                                     uint64_t booter_size)
 {
     struct nvidia_booter_info b = nvidia_parse_booter(booter, booter_size);
     if (b.problem)
         return b.problem;
-    int index = nvidia_booter_signature_index(
-        &b, nvidia_fuse_version_of(
-                nvidia_read_sec2_fuse(card, (uint8_t)b.ucode_id)));
-    if (index < 0)
-        return "в booter нет подписи под предохранитель SEC2";
+    /* Производственная подпись - всегда первая (индекс 0), как в nouveau
+       (gm200_flcn_fw_signature: индекс меняется только в debug-режиме).
+       Прежний выбор по fuse давал последнюю подпись при fuse=0. */
+    const int index = 0;
+    if (!b.signature_count)
+        return "в booter нет подписи";
     /* Раскладка как в nouveau (gm200/tu102): данные booter с начала блока,
        код ОС (nmem) за ними по 256 байт, app-код (imem) за nmem. nmem грузится
        в IMEM по nmem_offset без secure, app - в IMEM по imem_offset с secure;
@@ -1358,7 +1359,7 @@ const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gs
     const char *err = nv_prepare_image(gsp_buf, gsp_size);
     if (err)
         return err;
-    err = nv_prepare_booter(card, booter, booter_size);
+    err = nv_prepare_booter(booter, booter_size);
     if (err)
         return err;
     err = nv_prepare_bootloader(bootloader, bootloader_size, layout);
