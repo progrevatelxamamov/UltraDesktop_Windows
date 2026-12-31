@@ -108,7 +108,8 @@ int nvidia_card_count(void);
 struct nvidia_card *nvidia_card_get(int index);
 struct nvidia_state_regs nvidia_read_state_regs(const struct nvidia_card *card);
 uint32_t nvidia_read_gsp_fuse(const struct nvidia_card *card, uint8_t ucode_id);
-uint32_t nvidia_read_sec2_fuse(const struct nvidia_card *card, uint8_t ucode_id);
+uint32_t nvidia_read_engine_fuse(const struct nvidia_card *card,
+                                       uint32_t engine_id, uint8_t ucode_id);
 uint32_t nvidia_read_vbios(const struct nvidia_card *card, uint8_t *buf,
                            uint32_t cap);
 uint32_t nvidia_reg_read(uint64_t bar0, uint32_t off);

@@ -844,52 +844,77 @@ static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
     return NULL;
 }
 
-static const char *nv_prepare_booter(const uint8_t *booter,
-                                     uint64_t booter_size)
+static const char *nv_prepare_booter(const struct nvidia_card *card,
+                                     const uint8_t *booter, uint64_t booter_size)
 {
     struct nvidia_booter_info b = nvidia_parse_booter(booter, booter_size);
     if (b.problem)
         return b.problem;
-    /* Производственная подпись - всегда первая (индекс 0), как в nouveau
-       (gm200_flcn_fw_signature: индекс меняется только в debug-режиме).
-       Прежний выбор по fuse давал последнюю подпись при fuse=0. */
-    const int index = 0;
-    if (!b.signature_count)
-        return "в booter нет подписи";
-    /* Раскладка как в nouveau (gm200/tu102): данные booter с начала блока,
-       код ОС (nmem) за ними по 256 байт, app-код (imem) за nmem. nmem грузится
-       в IMEM по nmem_offset без secure, app - в IMEM по imem_offset с secure;
-       вектор запуска - nmem_offset. Смещения источника выровнены под DMA. */
-    if (b.nmem_offset + nv_align_up(b.nmem_size, NV_DMA_ALIGN) > b.imem_offset)
-        return "код ОС booter перекрывает app-код";
-    uint64_t nmem_src = nv_align_up(b.data_size, NV_DMA_ALIGN);
-    uint64_t imem_src = nmem_src + nv_align_up(b.nmem_size, NV_DMA_ALIGN);
-    nv_g.booter = nv_alloc_block(imem_src + b.imem_size);
-    if (!nv_g.booter.ptr)
-        return "нет памяти под booter";
-    memcpy(nv_g.booter.ptr, booter + b.data_offset, b.data_size);
-    memcpy(nv_g.booter.ptr + nmem_src, booter + b.data_offset, b.nmem_size);
-    memcpy(nv_g.booter.ptr + imem_src,
-           booter + b.data_offset + b.nmem_size, b.imem_size);
+    /* Ampere и новее (nouveau: ga102_flcn_fw + ga100_flcn_fw_signature):
+       подпись выбирается по fuse-версии движка; без fuse - последняя.
+       Turing (tu102, gm200_flcn_fw_signature): производственная подпись, индекс 0. */
+    const bool ga10x = card->chip.chipset >= 0x172;
+    int index = 0;
+    if (ga10x) {
+        uint32_t reg = nvidia_read_engine_fuse(card, b.engine_mask,
+                                               (uint8_t)b.ucode_id);
+        uint32_t fuse_ver = 0;
+        for (uint32_t r = reg; r; r >>= 1)
+            ++fuse_ver;
+        index = nvidia_booter_signature_index(&b, fuse_ver);
+    }
+    if (index < 0)
+        return "в booter нет подписи под предохранитель SEC2";
+    if (b.imem_offset > b.data_size || b.imem_size > b.data_size - b.imem_offset)
+        return "код app booter за концом данных";
+
+    struct nvidia_falcon_load *l = &nv_g.booter_load;
+    memset(l, 0, sizeof(*l));
+    uint64_t data_pad = nv_align_up(b.data_size, NV_DMA_ALIGN);
+    if (ga10x) {
+        /* ga102: в IMEM по адресу 0 грузится только app-код (secure), DMEM - без
+           secure, вектор запуска - app[0].offset. Копия app выровнена под DMA. */
+        nv_g.booter = nv_alloc_block(data_pad + b.imem_size);
+        if (!nv_g.booter.ptr)
+            return "нет памяти под booter";
+        memcpy(nv_g.booter.ptr, booter + b.data_offset, b.data_size);
+        memcpy(nv_g.booter.ptr + data_pad, booter + b.data_offset + b.imem_offset,
+               b.imem_size);
+        l->imem_src = (uint32_t)data_pad;
+        l->imem_dst = 0;
+        l->imem_size = b.imem_size;
+        l->boot_vec = b.imem_offset;
+        l->dmem_secure = false;
+    } else {
+        /* tu102: раскладка с nmem (код ОС) - см. комментарий ниже. */
+        if (b.nmem_offset + nv_align_up(b.nmem_size, NV_DMA_ALIGN) > b.imem_offset)
+            return "код ОС booter перекрывает app-код";
+        uint64_t imem_src = data_pad + nv_align_up(b.nmem_size, NV_DMA_ALIGN);
+        nv_g.booter = nv_alloc_block(imem_src + b.imem_size);
+        if (!nv_g.booter.ptr)
+            return "нет памяти под booter";
+        memcpy(nv_g.booter.ptr, booter + b.data_offset, b.data_size);
+        memcpy(nv_g.booter.ptr + data_pad, booter + b.data_offset, b.nmem_size);
+        memcpy(nv_g.booter.ptr + imem_src,
+               booter + b.data_offset + b.nmem_size, b.imem_size);
+        l->nmem_src = (uint32_t)data_pad;
+        l->nmem_dst = b.nmem_offset;
+        l->nmem_size = b.nmem_size;
+        l->imem_src = (uint32_t)imem_src;
+        l->imem_dst = b.imem_offset;
+        l->imem_size = b.imem_size;
+        l->boot_vec = b.nmem_offset;
+        l->dmem_secure = true;
+    }
     memcpy(nv_g.booter.ptr + b.patch_location,
            booter + b.signature_offset + (uint64_t)index * b.signature_size,
            b.signature_size);
-    struct nvidia_falcon_load *l = &nv_g.booter_load;
-    memset(l, 0, sizeof(*l));
     l->phys = nv_g.booter.phys;
-    l->nmem_src = (uint32_t)nmem_src;
-    l->nmem_dst = b.nmem_offset;
-    l->nmem_size = b.nmem_size;
-    l->imem_src = (uint32_t)imem_src;
-    l->imem_dst = b.imem_offset;
-    l->imem_size = b.imem_size;
     l->dmem_src = b.dmem_offset;
     l->dmem_size = b.dmem_size;
-    l->dmem_secure = true;
     l->pkc_offset = b.pkc_data_offset;
     l->engine_mask = b.engine_mask;
     l->ucode_id = b.ucode_id;
-    l->boot_vec = b.nmem_offset;
     return NULL;
 }
 
@@ -1359,7 +1384,7 @@ const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gs
     const char *err = nv_prepare_image(gsp_buf, gsp_size);
     if (err)
         return err;
-    err = nv_prepare_booter(booter, booter_size);
+    err = nv_prepare_booter(card, booter, booter_size);
     if (err)
         return err;
     err = nv_prepare_bootloader(bootloader, bootloader_size, layout);
