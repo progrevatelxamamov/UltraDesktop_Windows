@@ -34,5 +34,7 @@ bool bootcmd_root_mounted(void);
 const char *bootcmd_cmdline(void);
 /* Limine-модуль по суффиксу пути/string, данные уже в ОЗУ */
 const void *boot_module_find(const char *suffix, uint64_t *size_out);
+/* Указатель ровно на базу limine-модуля? (освобождать нельзя - не наша память) */
+bool boot_is_module_base(const void *p);
 
 #endif

@@ -370,19 +370,19 @@ uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out)
     if (size_out)
         *size_out = 0;
     /* Limine-модуль: прошивка уже в ОЗУ (boot():/firmware/nvidia/...),
-       VFS и корень не нужны; VFS-пути ниже - фолбэк. */
+       VFS и корень не нужны; VFS-пути ниже - фолбэк. Копию в malloc НЕ
+       делаем: 61 МБ одним malloc не выделяется (для крупных блоков malloc
+       идёт в PMM, а столько контигуальных страниц там нет), а память
+       модуля и так резидентна и принадлежит Limine. Возвращаем указатель
+       как есть; владелец освобождения - nvidia_fw_free (no-op для модуля). */
     uint64_t msize = 0;
     const uint8_t *mdata = boot_module_find(relpath, &msize);
     if (mdata && msize && msize <= (64ull << 20)) {
-        uint8_t *mbuf = (uint8_t *)malloc((size_t)msize);
-        if (mbuf) {
-            memcpy(mbuf, mdata, (size_t)msize);
-            if (size_out)
-                *size_out = msize;
-            kprintf(0, "[nvidia] прошивка %s из limine-модуля: %llu байт\r\n",
-                    relpath, (unsigned long long)msize);
-            return mbuf;
-        }
+        if (size_out)
+            *size_out = msize;
+        kprintf(0, "[nvidia] прошивка %s из limine-модуля: %llu байт\r\n",
+                relpath, (unsigned long long)msize);
+        return (uint8_t *)mdata;
     }
     int fd = nvidia_fw_open(relpath);
     if (fd < 0)
@@ -395,6 +395,8 @@ uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out)
     }
     uint8_t *buf = (uint8_t *)malloc((size_t)st.size);
     if (!buf) {
+        kprintf(0, "[nvidia] malloc %llu байт под %s не удался\r\n",
+                (unsigned long long)st.size, relpath);
         vfs_close(fd);
         return NULL;
     }
@@ -416,4 +418,15 @@ uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out)
     kprintf(0, "[nvidia] прошивка %s: %llu байт\r\n", relpath,
             (unsigned long long)st.size);
     return buf;
+}
+
+/* Освободить результат nvidia_fw_load: модульный буфер - no-op (память
+   Limine), VFS-копия - обычный free. */
+void nvidia_fw_free(uint8_t *p)
+{
+    if (!p)
+        return;
+    if (boot_is_module_base(p))
+        return;
+    free(p);
 }
