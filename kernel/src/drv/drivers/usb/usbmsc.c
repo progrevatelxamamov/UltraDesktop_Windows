@@ -620,6 +620,8 @@ usb_msc_init(usbdev_t *dev)
 		msc_protocol_strings[interface->bInterfaceProtocol]);
 
 	if (interface->bInterfaceProtocol != 0x50) {
+		kprintf(0, "[xhci] MSC слот %d: протокол %02x не BOT (0x50), detach\r\n",
+			dev->address, interface->bInterfaceProtocol);
 		usb_debug("  Protocol not supported.\n");
 		usb_detach_device(dev->controller, dev->address);
 		return;
@@ -629,6 +631,8 @@ usb_msc_init(usbdev_t *dev)
 		(interface->bInterfaceSubClass != 5) &&	// ATAPI 8070
 		(interface->bInterfaceSubClass != 6)) {	// SCSI
 		/* Other protocols, such as ATAPI don't seem to be very popular. looks like ATAPI would be really easy to add, if necessary. */
+		kprintf(0, "[xhci] MSC слот %d: подкласс %d не поддерживается, detach\r\n",
+			dev->address, interface->bInterfaceSubClass);
 		usb_debug("  Interface SubClass not supported.\n");
 		usb_detach_device(dev->controller, dev->address);
 		return;
@@ -670,11 +674,13 @@ void usb_msc_force_init(usbdev_t *dev, u32 quirks)
 	}
 
 	if (MSC_INST(dev)->bulk_in == 0) {
+		kprintf(0, "[xhci] MSC слот %d: bulk-in endpoint не найден, detach\r\n", dev->address);
 		usb_debug("couldn't find bulk-in endpoint.\n");
 		usb_detach_device(dev->controller, dev->address);
 		return;
 	}
 	if (MSC_INST(dev)->bulk_out == 0) {
+		kprintf(0, "[xhci] MSC слот %d: bulk-out endpoint не найден, detach\r\n", dev->address);
 		usb_debug("couldn't find bulk-out endpoint.\n");
 		usb_detach_device(dev->controller, dev->address);
 		return;
@@ -689,6 +695,7 @@ void usb_msc_force_init(usbdev_t *dev, u32 quirks)
 	udelay(50);
 
 	initialize_luns(dev);
+	kprintf(0, "[xhci] MSC слот %d: LUNов %d\r\n", dev->address, MSC_INST(dev)->num_luns);
 	usb_debug("  has %d luns\n", MSC_INST(dev)->num_luns);
 
 	/* Test if unit is ready (nothing to do if it isn't). */
@@ -711,6 +718,13 @@ usb_msc_poll(usbdev_t *dev)
 	int prev_ready = msc->ready;
 	unsigned int prev_blocksize = msc->blocksize;
 	unsigned int prev_numblocks = msc->numblocks;
+
+	/* TUR по неподготовленному устройству - секунды bulk-таймаутов;
+	 * в poll-цикле не дёргаем его чаще, чем раз в ~200 проходов, иначе
+	 * мёртвый BOT морозит owner-поток (все USB HID). */
+	static unsigned int s_tur_skip;
+	if (!prev_ready && (s_tur_skip++ % 200) != 0)
+		return;
 
 	if (usb_msc_test_unit_ready(dev) == USB_MSC_DETACHED)
 		return;

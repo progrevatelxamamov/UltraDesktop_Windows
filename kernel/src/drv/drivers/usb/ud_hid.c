@@ -378,11 +378,9 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 	int hid_cls = -1; /* результат классификации по дескриптору (для лога) */
 
 	if (iface->sub == 1) {
-		/* bootable: пробуем boot-протокол */
-		int pr = ud_ctrl(dev,
-				 gen_bmRequestType(host_to_device, class_type, iface_recp),
-				 0x0B /* SET_PROTOCOL */, 0, (u16)iface->num, 0, NULL);
-		kprintf(0, "[xhci] HID слот %d: SET_PROTOCOL(boot) -> %d\r\n", dev->address, pr);
+		/* bootable: сначала классификация по дескриптору (блок ниже),
+		 * потом SET_PROTOCOL: в boot-режиме часть устройств столит
+		 * GET_DESCRIPTOR(report), и мышь уезжала в клавиатуру по prot. */
 		h->boot = 1;
 		h->mouse = (iface->prot == 2);
 		/* Класс уточняем по report descriptor'у: одним prot не угадать
@@ -412,6 +410,12 @@ static void ud_hid_init_iface(usbdev_t *dev, ud_iface_t *iface)
 			else if (iface->prot == 0 && ep->maxpacketsize >= 3 &&
 				 ep->maxpacketsize <= 5)
 				h->mouse = 1; /* последний резерв: boot-мыши шлют 3..5 байт, клавиатуры - 8 */
+		}
+		{
+			int pr = ud_ctrl(dev,
+				       gen_bmRequestType(host_to_device, class_type, iface_recp),
+				       0x0B /* SET_PROTOCOL */, 0, (u16)iface->num, 0, NULL);
+			kprintf(0, "[xhci] HID слот %d: SET_PROTOCOL(boot) -> %d\r\n", dev->address, pr);
 		}
 		h->report_len = h->mouse ? 5 : 8;
 		if (ep->maxpacketsize > h->report_len) h->report_len = ep->maxpacketsize;
