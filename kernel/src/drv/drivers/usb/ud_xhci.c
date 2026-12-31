@@ -106,14 +106,26 @@ static int ud_msc_service(ud_msc_t *m)
 void usbdisk_create(usbdev_t *dev)
 {
 	usbmsc_inst_t *inst = MSC_INST(dev);
-	if (!inst || inst->data) return;
+	if (!inst) return;
+	/* inst->data мог остаться мусором от malloc (libpayload его не
+	 * инициализирует) - истина про созданные диски это реестр g_mscs. */
+	for (ud_msc_t *e = g_mscs; e; e = e->next)
+		if (e->dev == dev) return;
+	if (inst->data) {
+		kprintf(0, "[xhci] MSC слот %d: inst->data занят чужим (%p), перезаписываю\r\n",
+			dev->address, inst->data);
+	}
 	if (!inst->blocksize || !inst->numblocks) {
 		kprintf(0, "[xhci] MSC слот %d: геометрия ещё неизвестна, диск не создан\r\n",
 			dev->address);
 		return;
 	}
 	ud_msc_t *m = (ud_msc_t *)malloc(sizeof(*m));
-	if (!m) return;
+	if (!m) {
+		kprintf(0, "[xhci] MSC слот %d: нет памяти под блок-диск\r\n",
+			dev->address);
+		return;
+	}
 	memset(m, 0, sizeof(*m));
 	m->dev = dev;
 	m->inst = inst;
@@ -124,6 +136,9 @@ void usbdisk_create(usbdev_t *dev)
 	m->disk = disk_register(DISK_TYPE_USB, NULL, m->model,
 				inst->numblocks, inst->blocksize,
 				&g_ud_msc_ops, m);
+	if (!m->disk)
+		kprintf(0, "[xhci] MSC слот %d: disk_register не удался\r\n",
+			dev->address);
 	m->next = g_mscs;
 	g_mscs = m;
 	kprintf(0, "[xhci] MSC слот %d: %s, блоков %u по %u\r\n",
