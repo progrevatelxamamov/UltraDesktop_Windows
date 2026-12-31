@@ -33,6 +33,7 @@
 #define NV_BCR_CORE_RISCV     (1u << 4)
 #define NV_FBIF_ALLOW_PHYS    (1u << 7)
 #define NV_TRANSCFG_MASK      7u
+#define NV_TRANSCFG_HI_BIT    (1u << 16)  /* сбрасывается как в nouveau: mask 0x10007, val 0 */
 #define NV_TRANSCFG_SYSMEM_PHYS (1u | (1u << 2))
 #define NV_DMA_SIZE_256       (6u << 8)
 #define NV_DMA_IMEM           (1u << 4)
@@ -181,7 +182,8 @@ bool nvidia_falcon_load(const struct nvidia_falcon *f,
         return false;
     nvidia_falcon_dma_reset(f);
     nv_wr(f, NV_F_FBIF_TRANSCFG,
-          (nv_rd(f, NV_F_FBIF_TRANSCFG) & ~NV_TRANSCFG_MASK) |
+          (nv_rd(f, NV_F_FBIF_TRANSCFG) &
+           ~(NV_TRANSCFG_MASK | NV_TRANSCFG_HI_BIT)) |
               NV_TRANSCFG_SYSMEM_PHYS);
     /* Код ОС (nmem) - не secure, app-код (imem) - secure. */
     if (l->nmem_size &&
