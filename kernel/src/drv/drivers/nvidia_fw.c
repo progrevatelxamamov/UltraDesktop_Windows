@@ -2,6 +2,8 @@
 #include <drv/nvidia.h>
 #include <fs/vfs.h>
 #include <mm/malloc.h>
+#include <services/bootcmd.h>
+#include <stb.h> /* kprintf */
 #include <string.h>
 
 static uint32_t nv_rd32(const uint8_t *p)
@@ -293,6 +295,34 @@ static int nv_try_open(const char *prefix, const char *relpath)
 
 int nvidia_fw_open(const char *relpath)
 {
+    /* Явный каталог прошивок из cmdline limine: nvfw=<база> (каталог
+       firmware/ внутри) или nvfw=<.../firmware/nvidia> напрямую.
+       Пробуем первым: ESP может не быть смонтирован как корень, а
+       флешка с прошивкой видна как /mnt/<имя>. */
+    const char *cmd = bootcmd_cmdline();
+    if (cmd) {
+        const char *p = strstr(cmd, "nvfw=");
+        if (p) {
+            char dir[128];
+            size_t k = 0;
+            for (p += 5; *p && *p != ' ' && k < sizeof(dir) - 1; ++p)
+                dir[k++] = *p;
+            dir[k] = 0;
+            if (k) {
+                int fd = nv_try_open(dir, relpath);
+                if (fd >= 0)
+                    return fd;
+                const char *sfx = "/firmware/nvidia";
+                size_t dl = strlen(dir), sl = strlen(sfx);
+                if (dl > sl && strcmp(dir + dl - sl, sfx) == 0 &&
+                    strncmp(relpath, "firmware/nvidia/", 16) == 0) {
+                    fd = nv_try_open(dir, relpath + 16);
+                    if (fd >= 0)
+                        return fd;
+                }
+            }
+        }
+    }
     int fd = nv_try_open("", relpath);
     if (fd >= 0)
         return fd;
@@ -355,5 +385,7 @@ uint8_t *nvidia_fw_load(const char *relpath, uint64_t *size_out)
     vfs_close(fd);
     if (size_out)
         *size_out = st.size;
+    kprintf(0, "[nvidia] прошивка %s: %llu байт\r\n", relpath,
+            (unsigned long long)st.size);
     return buf;
 }
