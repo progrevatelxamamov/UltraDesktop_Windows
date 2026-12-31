@@ -1,4 +1,5 @@
 #include <services/diskservice.h>
+#include <services/partservice.h>
 #include <mm/malloc.h>
 #include <memory.h>
 #include <klog.h>
@@ -153,6 +154,7 @@ disk_t *disk_register(disk_type_t type,
                 d->name, d->model, cap_mb, d->sectors);
     }
 
+    part_cache_invalidate(d->name);
     if (g_notify_cb)
         g_notify_cb(g_notify_ctx, d, true);
 
@@ -190,6 +192,7 @@ int disk_unregister(disk_t *disk) {
     g_disk_count--;
     /* Уведомление до free: обработчик (VFS) ещё может читать имя диска.
        Для корневого диска обработчик уходит в BSOD и не возвращает. */
+    part_cache_invalidate(disk->name);
     if (g_notify_cb)
         g_notify_cb(g_notify_ctx, disk, false);
     free(disk);

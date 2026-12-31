@@ -692,18 +692,79 @@ int part_scheme_of(disk_t *disk)
     return (int)info.scheme;
 }
 
+/* Кэш таблицы разделов: part_list дёргается из devfs_iterate на каждый
+ * ls /dev, и без кэша каждое перечисление читало таблицу с железа
+ * (USB MSC - через mailbox xHCI-потока: системный зависон). */
+#define PART_CACHE_SLOTS 8
+#define PART_CACHE_MAX 32
+
+struct part_cache_slot {
+    char name[32];
+    int count;
+    bool valid;
+    struct part_entry entries[PART_CACHE_MAX];
+};
+
+static struct part_cache_slot s_part_cache[PART_CACHE_SLOTS];
+
+static struct part_cache_slot *part_cache_slot_for(const char *name,
+                                                   bool create)
+{
+    struct part_cache_slot *free_slot = NULL;
+    for (int i = 0; i < PART_CACHE_SLOTS; i++) {
+        struct part_cache_slot *s = &s_part_cache[i];
+        if (s->valid && !strcmp(s->name, name))
+            return s;
+        if (!s->valid && !free_slot)
+            free_slot = s;
+    }
+    if (create && free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
+        strncpy(free_slot->name, name, sizeof(free_slot->name) - 1);
+        return free_slot;
+    }
+    return NULL;
+}
+
+void part_cache_invalidate(const char *disk_name)
+{
+    if (!disk_name)
+        return;
+    struct part_cache_slot *s = part_cache_slot_for(disk_name, false);
+    if (s)
+        s->valid = false;
+}
+
 int part_list(disk_t *disk, struct part_entry *out, int max)
 {
     if (!disk || max < 0)
         return -EINVAL;
     if (max > 0 && !out)
         return -EINVAL;
+    struct part_cache_slot *slot = part_cache_slot_for(disk->name, true);
+    if (slot && slot->valid) {
+        int n = slot->count < max ? slot->count : max;
+        if (n > 0)
+            memcpy(out, slot->entries, (size_t)n * sizeof(*out));
+        return n;
+    }
     struct part_table_info info;
     int err = fill_info(disk, &info);
     if (err)
         return err;
     if (info.scheme == PART_SCHEME_NONE)
         return 0;
+    if (slot) {
+        int n = collect_entries(disk, &info, slot->entries, PART_CACHE_MAX);
+        if (n < 0)
+            return n;
+        slot->count = n;
+        slot->valid = true;
+        int m = n < max ? n : max;
+        if (m > 0)
+            memcpy(out, slot->entries, (size_t)m * sizeof(*out));
+        return m;
+    }
     return collect_entries(disk, &info, out, max);
 }
 
