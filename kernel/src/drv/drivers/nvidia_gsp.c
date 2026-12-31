@@ -694,6 +694,7 @@ struct nv_block {
 };
 
 #define NV_IMG_BLOCK_PAGES 1024u
+#define NV_IMG_BLOCK_BYTES (NV_IMG_BLOCK_PAGES * NV_GSP_PAGE)
 #define NV_IMG_MAX_BLOCKS  64u
 
 struct nv_scatter {
@@ -793,42 +794,7 @@ static void nv_build_shared(void)
                    NV_RMARGS_SIZE);
 }
 
-/* Запись в FB через PRAMIN-окно BAR0 (регистр 0x1700 выбирает 64КБ-чанк,
- * данные - по BAR0+0x700000). Прямой memcpy по BAR1 падал в page fault:
- * окно BAR1 покрывает не весь диапазон elf-адресов. */
-static void nv_fb_write(const struct nvidia_card *card, uint64_t fb_off,
-                        const uint8_t *src, uint64_t size)
-{
-    const uint32_t PRAMIN_WINDOW = 0x1700, PRAMIN_BASE = 0x700000,
-                   PRAMIN_SHIFT = 16, PRAMIN_MASK = 0xFFFF;
-    uint64_t bar0 = card->bar0;
-    /* card->bar0 - физический адрес: окно данных PRAMIN мапим через
-     * vmm_map_mmio один раз; прямой VA = phys+0x700000 не замаплен. */
-    volatile uint8_t *win =
-        (volatile uint8_t *)(uintptr_t)vmm_map_mmio(
-            bar0 + PRAMIN_BASE, PRAMIN_MASK + 1,
-            PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE |
-                PTE_WRITE_THROUGH);
-    if (!win)
-        return;
-    uint32_t saved = nvidia_reg_read(bar0, PRAMIN_WINDOW);
-    while (size) {
-        uint64_t room = (PRAMIN_MASK + 1) - (fb_off & PRAMIN_MASK);
-        uint64_t chunk = size < room ? size : room;
-        nvidia_reg_write(bar0, PRAMIN_WINDOW,
-                         (uint32_t)(fb_off >> PRAMIN_SHIFT));
-        memcpy((void *)(win + (fb_off & PRAMIN_MASK)), src, (size_t)chunk);
-        fb_off += chunk;
-        src += chunk;
-        size -= chunk;
-    }
-    nvidia_reg_write(bar0, PRAMIN_WINDOW, saved);
-    __asm__ volatile("mfence" ::: "memory");
-}
-
-static const char *nv_prepare_image(const struct nvidia_card *card,
-                                    const uint8_t *gsp, uint64_t gsp_size,
-                                    const struct nvidia_fb_layout *layout)
+static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
 {
     struct nvidia_elf_section image, sig;
     if (!nvidia_find_elf_section(gsp, gsp_size, ".fwimage", &image) ||
@@ -840,7 +806,23 @@ static const char *nv_prepare_image(const struct nvidia_card *card,
        SEC2-booter читает и верифицирует его оттуда. Раньше образ клался
        в host-scatter, booter на нулях в FB возвращал ошибку 0x0b.
        Radix3-записи тоже указывают на страницы FB, не sysmem. */
-    nv_fb_write(card, layout->elf.start, gsp + image.offset, image.size);
+    /* Образ GSP остается в sysmem (как в nouveau/OpenRM): SEC2-booter и
+       bootloader сами копируют его в WPR2 по radix3-таблице. */
+    uint64_t blocks = (image.size + NV_IMG_BLOCK_BYTES - 1) / NV_IMG_BLOCK_BYTES;
+    if (blocks > NV_IMG_MAX_BLOCKS)
+        return "образ GSP слишком большой";
+    nv_g.image.blocks = (uint32_t)blocks;
+    nv_g.image.size = image.size;
+    for (uint64_t b = 0; b < blocks; ++b) {
+        uint64_t off = b * NV_IMG_BLOCK_BYTES;
+        uint64_t n = image.size - off;
+        if (n > NV_IMG_BLOCK_BYTES)
+            n = NV_IMG_BLOCK_BYTES;
+        struct nv_block blk = nv_copy_block(gsp + image.offset + off, n);
+        if (!blk.ptr)
+            return "нет памяти под образ GSP";
+        nv_g.image.base[b] = blk.phys;
+    }
     nv_g.signature = nv_alloc_block(sig.size);
     nv_g.level2 = nv_alloc_block(r.level2_pages * NV_GSP_PAGE);
     nv_g.level1 = nv_alloc_block(r.level1_pages * NV_GSP_PAGE);
@@ -852,7 +834,8 @@ static const char *nv_prepare_image(const struct nvidia_card *card,
     nv_g.signature_size = sig.size;
     uint64_t *l2 = (uint64_t *)nv_g.level2.ptr;
     for (uint64_t i = 0; i < r.data_pages; ++i)
-        l2[i] = layout->elf.start + i * NV_GSP_PAGE;
+        l2[i] = nv_g.image.base[i / NV_IMG_BLOCK_PAGES] +
+                (i % NV_IMG_BLOCK_PAGES) * NV_GSP_PAGE;
     uint64_t *l1 = (uint64_t *)nv_g.level1.ptr;
     for (uint64_t i = 0; i < r.level2_pages; ++i)
         l1[i] = nv_g.level2.phys + i * NV_GSP_PAGE;
@@ -1355,7 +1338,7 @@ const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gs
     if (!nv_alloc_shared())
         return "нет памяти под очереди GSP";
     nv_build_shared();
-    const char *err = nv_prepare_image(card, gsp_buf, gsp_size, layout);
+    const char *err = nv_prepare_image(gsp_buf, gsp_size);
     if (err)
         return err;
     err = nv_prepare_booter(card, booter, booter_size);
