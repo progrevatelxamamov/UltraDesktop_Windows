@@ -760,53 +760,6 @@ static struct nv_block nv_copy_block(const uint8_t *data, uint64_t size)
     return b;
 }
 
-static bool nv_scatter_alloc(struct nv_scatter *s, uint64_t bytes)
-{
-    memset(s, 0, sizeof(*s));
-    uint64_t pages = (bytes + NV_GSP_PAGE - 1) / NV_GSP_PAGE;
-    uint32_t blocks =
-        (uint32_t)((pages + NV_IMG_BLOCK_PAGES - 1) / NV_IMG_BLOCK_PAGES);
-    if (blocks == 0 || blocks > NV_IMG_MAX_BLOCKS)
-        return false;
-    for (uint32_t i = 0; i < blocks; ++i) {
-        void *mem = pmm_alloc(NV_IMG_BLOCK_PAGES);
-        if (!mem)
-            return false;
-        s->base[i] = (uint64_t)(uintptr_t)mem;
-        memset(nv_phys2virt(s->base[i]), 0,
-               (size_t)NV_IMG_BLOCK_PAGES * PAGE_SIZE);
-    }
-    s->blocks = blocks;
-    s->size = bytes;
-    return true;
-}
-
-static uint8_t *nv_scatter_ptr(struct nv_scatter *s, uint64_t off)
-{
-    uint64_t block_bytes = (uint64_t)NV_IMG_BLOCK_PAGES * PAGE_SIZE;
-    return nv_phys2virt(s->base[off / block_bytes]) + (off % block_bytes);
-}
-
-static uint64_t nv_scatter_page_phys(const struct nv_scatter *s, uint64_t page)
-{
-    return s->base[page / NV_IMG_BLOCK_PAGES] +
-           (page % NV_IMG_BLOCK_PAGES) * NV_GSP_PAGE;
-}
-
-static bool nv_scatter_copy_from_buf(struct nv_scatter *s,
-                                     const uint8_t *src, uint64_t size)
-{
-    uint64_t done = 0;
-    while (done < size) {
-        uint64_t block_bytes = (uint64_t)NV_IMG_BLOCK_PAGES * PAGE_SIZE;
-        uint64_t room = block_bytes - (done % block_bytes);
-        uint64_t n = (size - done) < room ? (size - done) : room;
-        memcpy(nv_scatter_ptr(s, done), src + done, (size_t)n);
-        done += n;
-    }
-    return true;
-}
-
 static bool nv_alloc_shared(void)
 {
     uint64_t log_bytes = (uint64_t)NV_LIBOS_LOG_PAGES * NV_GSP_PAGE;
@@ -839,7 +792,9 @@ static void nv_build_shared(void)
                    NV_RMARGS_SIZE);
 }
 
-static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
+static const char *nv_prepare_image(const struct nvidia_card *card,
+                                    const uint8_t *gsp, uint64_t gsp_size,
+                                    const struct nvidia_fb_layout *layout)
 {
     struct nvidia_elf_section image, sig;
     if (!nvidia_find_elf_section(gsp, gsp_size, ".fwimage", &image) ||
@@ -847,8 +802,13 @@ static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
                                  &sig))
         return "в файле GSP нет образа или подписи";
     struct nvidia_radix3_sizes r = nvidia_radix3_sizes(image.size);
-    if (!nv_scatter_alloc(&nv_g.image, image.size))
-        return "нет памяти под образ GSP";
+    /* Образ GSP обязан лежать в FB по elf.start (адрес уходит в wpr_meta):
+       SEC2-booter читает и верифицирует его оттуда. Раньше образ клался
+       в host-scatter, booter на нулях в FB возвращал ошибку 0x0b.
+       Radix3-записи тоже указывают на страницы FB, не sysmem. */
+    memcpy((void *)(card->bar1 + layout->elf.start), gsp + image.offset,
+           (size_t)image.size);
+    __asm__ volatile("mfence" ::: "memory");
     nv_g.signature = nv_alloc_block(sig.size);
     nv_g.level2 = nv_alloc_block(r.level2_pages * NV_GSP_PAGE);
     nv_g.level1 = nv_alloc_block(r.level1_pages * NV_GSP_PAGE);
@@ -858,11 +818,9 @@ static const char *nv_prepare_image(const uint8_t *gsp, uint64_t gsp_size)
         return "нет памяти под образ GSP";
     memcpy(nv_g.signature.ptr, gsp + sig.offset, (size_t)sig.size);
     nv_g.signature_size = sig.size;
-    if (!nv_scatter_copy_from_buf(&nv_g.image, gsp + image.offset, image.size))
-        return "образ GSP не прочитался";
     uint64_t *l2 = (uint64_t *)nv_g.level2.ptr;
     for (uint64_t i = 0; i < r.data_pages; ++i)
-        l2[i] = nv_scatter_page_phys(&nv_g.image, i);
+        l2[i] = layout->elf.start + i * NV_GSP_PAGE;
     uint64_t *l1 = (uint64_t *)nv_g.level1.ptr;
     for (uint64_t i = 0; i < r.level2_pages; ++i)
         l1[i] = nv_g.level2.phys + i * NV_GSP_PAGE;
@@ -1365,7 +1323,7 @@ const char *nvidia_gsp_prepare(const struct nvidia_card *card, const uint8_t *gs
     if (!nv_alloc_shared())
         return "нет памяти под очереди GSP";
     nv_build_shared();
-    const char *err = nv_prepare_image(gsp_buf, gsp_size);
+    const char *err = nv_prepare_image(card, gsp_buf, gsp_size, layout);
     if (err)
         return err;
     err = nv_prepare_booter(card, booter, booter_size);
