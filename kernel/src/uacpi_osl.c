@@ -181,6 +181,18 @@ void uacpi_kernel_free_spinlock(uacpi_handle handle) {
     if (handle) uacpi_kernel_free(handle);
 }
 
+/* Запрет/восстановление всех прерываний на текущем CPU (cli/sti через RFLAGS).
+ * uACPI вызывает их вокруг записи регистров перехода в сон (S5 / reboot). */
+uacpi_interrupt_state uacpi_kernel_disable_interrupts(void) {
+    OSL_TRACE();
+    return (uacpi_interrupt_state)kp_irq_save_disable();
+}
+
+void uacpi_kernel_restore_interrupts(uacpi_interrupt_state state) {
+    OSL_TRACE();
+    kp_irq_restore((uint64_t)state);
+}
+
 uacpi_cpu_flags uacpi_kernel_lock_spinlock(uacpi_handle handle) {
     OSL_TRACE();
     kp_spinlock_t *sl = (kp_spinlock_t *)handle;
