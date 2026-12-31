@@ -58,6 +58,10 @@ struct vfs_input_event_rec {
 };
 
 static struct vfsdev_node *s_root_node;
+/* Дерево devfs, смонтированное на "/" (с точками монтирования dev и mnt).
+ * Монтирование на /dev получает свое дерево, где узлы лежат прямо в корне;
+ * служебные каталоги создаются только здесь, чтобы не попадать в /dev. */
+static struct vfsdev_node *s_boot_root;
 static struct vfsdev_node *s_dev_node;
 static struct vfsdev_node *s_mnt_node;
 static struct vfsdev_node *s_input_node;
@@ -392,7 +396,7 @@ int vfsdev_ensure_dir(const char *path)
     if (!path || path[0] != '/')
         return -EINVAL;
     vfs_lock();
-    struct vfsdev_node *cur = s_root_node;
+    struct vfsdev_node *cur = s_boot_root;
     if (!cur) {
         vfs_unlock();
         return -ENODEV;
@@ -880,13 +884,20 @@ static int devfs_statfs(struct vfs_super *sb, struct vfs_statfs *st)
 
 static void devfs_put_super(struct vfs_super *sb)
 {
-    node_free_tree(s_root_node);
-    s_root_node = NULL;
-    s_dev_node = NULL;
-    s_mnt_node = NULL;
-    s_input_node = NULL;
-    s_net_node = NULL;
-    (void)sb;
+    struct vfsdev_node *tree = sb ? sb->s_data : NULL;
+    if (!tree)
+        return;
+    if (tree == s_boot_root)
+        s_boot_root = NULL;
+    if (tree == s_root_node) {
+        s_root_node = NULL;
+        s_dev_node = NULL;
+        s_mnt_node = NULL;
+        s_input_node = NULL;
+        s_net_node = NULL;
+    }
+    node_free_tree(tree);
+    sb->s_data = NULL;
 }
 
 static const struct super_operations devfs_super_ops = {
@@ -900,15 +911,23 @@ static int devfs_mount_fn(struct vfs_mount *mnt, const char *source,
     (void)source;
     (void)options;
     (void)flags;
+    bool boot = (s_boot_root == NULL);
     s_root_node = node_new("", KIND_DIR, 0755);
     if (!s_root_node)
         return -ENOMEM;
-    s_dev_node = node_new("dev", KIND_DIR, 0755);
-    s_mnt_node = node_new("mnt", KIND_DIR, 0755);
-    if (!s_dev_node || !s_mnt_node)
-        return -ENOMEM;
-    node_attach(s_root_node, s_dev_node);
-    node_attach(s_root_node, s_mnt_node);
+    if (boot) {
+        s_dev_node = node_new("dev", KIND_DIR, 0755);
+        s_mnt_node = node_new("mnt", KIND_DIR, 0755);
+        if (!s_dev_node || !s_mnt_node)
+            return -ENOMEM;
+        node_attach(s_root_node, s_dev_node);
+        node_attach(s_root_node, s_mnt_node);
+        s_boot_root = s_root_node;
+    } else {
+        /* devfs на /dev: корень этого дерева и есть /dev */
+        s_dev_node = s_root_node;
+        s_mnt_node = NULL;
+    }
     struct vfsdev_node *n = NULL;
     n = node_new("null", KIND_NULL, 0666);
     if (n)
