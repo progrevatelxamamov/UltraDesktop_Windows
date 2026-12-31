@@ -60,6 +60,8 @@ static int osl_is_owner(void)
 	return cur && g_owner_tid && cur->tid == g_owner_tid;
 }
 
+int ud_osl_is_owner(void) { return osl_is_owner(); }
+
 void mdelay(unsigned msec)
 {
 	if (osl_is_owner())

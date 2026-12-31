@@ -68,6 +68,7 @@ uint64_t virt_to_phys(const void *v);
 void *phys_to_virt(uint64_t p);
 void *ud_osl_map_mmio(uint64_t phys, uint64_t size);
 void ud_osl_set_owner(uint64_t tid);
+int ud_osl_is_owner(void);
 
 /* MMIO-доступ, как в libpayload arch/io.h */
 static inline u32 read32(const volatile void *addr)
