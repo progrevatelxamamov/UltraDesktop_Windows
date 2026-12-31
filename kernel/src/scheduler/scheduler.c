@@ -301,8 +301,10 @@ void sched_sleep_ms(uint64_t ms) {
 }
 
 void sched_yield(void) {
-    /* Простейший yield — дождаться тика. */
-    __asm__ volatile("hlt");
+    /* Простейший yield — дождаться тика. Прерывания разрешаем явно: при
+       IF=0 одиночный hlt не проснётся и поток (вместе с шеллом) встанет
+       навсегда, как в зависаниях ls / и gpu second yes. */
+    __asm__ volatile("sti\n\thlt\n\tcli" ::: "memory");
 }
 
 /* Блокировка текущего потока до sched_wake_thread (futex). Тик отдаёт CPU
