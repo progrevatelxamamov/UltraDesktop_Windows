@@ -792,6 +792,31 @@ static void nv_build_shared(void)
                    NV_RMARGS_SIZE);
 }
 
+/* Запись в FB через PRAMIN-окно BAR0 (регистр 0x1700 выбирает 64КБ-чанк,
+ * данные - по BAR0+0x700000). Прямой memcpy по BAR1 падал в page fault:
+ * окно BAR1 покрывает не весь диапазон elf-адресов. */
+static void nv_fb_write(const struct nvidia_card *card, uint64_t fb_off,
+                        const uint8_t *src, uint64_t size)
+{
+    const uint32_t PRAMIN_WINDOW = 0x1700, PRAMIN_BASE = 0x700000,
+                   PRAMIN_SHIFT = 16, PRAMIN_MASK = 0xFFFF;
+    uint64_t bar0 = card->bar0;
+    uint32_t saved = nvidia_reg_read(bar0, PRAMIN_WINDOW);
+    while (size) {
+        uint64_t room = (PRAMIN_MASK + 1) - (fb_off & PRAMIN_MASK);
+        uint64_t chunk = size < room ? size : room;
+        nvidia_reg_write(bar0, PRAMIN_WINDOW,
+                         (uint32_t)(fb_off >> PRAMIN_SHIFT));
+        memcpy((void *)(bar0 + PRAMIN_BASE + (fb_off & PRAMIN_MASK)), src,
+               (size_t)chunk);
+        fb_off += chunk;
+        src += chunk;
+        size -= chunk;
+    }
+    nvidia_reg_write(bar0, PRAMIN_WINDOW, saved);
+    __asm__ volatile("mfence" ::: "memory");
+}
+
 static const char *nv_prepare_image(const struct nvidia_card *card,
                                     const uint8_t *gsp, uint64_t gsp_size,
                                     const struct nvidia_fb_layout *layout)
@@ -806,9 +831,7 @@ static const char *nv_prepare_image(const struct nvidia_card *card,
        SEC2-booter читает и верифицирует его оттуда. Раньше образ клался
        в host-scatter, booter на нулях в FB возвращал ошибку 0x0b.
        Radix3-записи тоже указывают на страницы FB, не sysmem. */
-    memcpy((void *)(card->bar1 + layout->elf.start), gsp + image.offset,
-           (size_t)image.size);
-    __asm__ volatile("mfence" ::: "memory");
+    nv_fb_write(card, layout->elf.start, gsp + image.offset, image.size);
     nv_g.signature = nv_alloc_block(sig.size);
     nv_g.level2 = nv_alloc_block(r.level2_pages * NV_GSP_PAGE);
     nv_g.level1 = nv_alloc_block(r.level1_pages * NV_GSP_PAGE);
