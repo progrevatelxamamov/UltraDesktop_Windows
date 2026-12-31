@@ -35,6 +35,7 @@ const char *nvidia_dp_config_stream(const struct nvidia_card *card,
 #define NV_GSP_PAGE        4096ull
 #define NV_WPR_META_SIZE   256u
 #define NV_MB              (1ull << 20)
+#define NV_DMA_ALIGN       256ull
 #define NV_GBQ_MB          (1ull << 30)
 
 static uint64_t nv_align_down(uint64_t v, uint64_t a)
@@ -854,16 +855,32 @@ static const char *nv_prepare_booter(const struct nvidia_card *card,
                 nvidia_read_sec2_fuse(card, (uint8_t)b.ucode_id)));
     if (index < 0)
         return "в booter нет подписи под предохранитель SEC2";
-    nv_g.booter = nv_copy_block(booter + b.data_offset, b.data_size);
+    /* Раскладка как в nouveau (gm200/tu102): данные booter с начала блока,
+       код ОС (nmem) за ними по 256 байт, app-код (imem) за nmem. nmem грузится
+       в IMEM по nmem_offset без secure, app - в IMEM по imem_offset с secure;
+       вектор запуска - nmem_offset. Смещения источника выровнены под DMA. */
+    if (b.nmem_offset + nv_align_up(b.nmem_size, NV_DMA_ALIGN) > b.imem_offset)
+        return "код ОС booter перекрывает app-код";
+    uint64_t nmem_src = nv_align_up(b.data_size, NV_DMA_ALIGN);
+    uint64_t imem_src = nmem_src + nv_align_up(b.nmem_size, NV_DMA_ALIGN);
+    nv_g.booter = nv_alloc_block(imem_src + b.imem_size);
     if (!nv_g.booter.ptr)
         return "нет памяти под booter";
+    memcpy(nv_g.booter.ptr, booter + b.data_offset, b.data_size);
+    memcpy(nv_g.booter.ptr + nmem_src, booter + b.data_offset, b.nmem_size);
+    memcpy(nv_g.booter.ptr + imem_src,
+           booter + b.data_offset + b.nmem_size, b.imem_size);
     memcpy(nv_g.booter.ptr + b.patch_location,
            booter + b.signature_offset + (uint64_t)index * b.signature_size,
            b.signature_size);
     struct nvidia_falcon_load *l = &nv_g.booter_load;
     memset(l, 0, sizeof(*l));
     l->phys = nv_g.booter.phys;
-    l->imem_src = b.imem_offset;
+    l->nmem_src = (uint32_t)nmem_src;
+    l->nmem_dst = b.nmem_offset;
+    l->nmem_size = b.nmem_size;
+    l->imem_src = (uint32_t)imem_src;
+    l->imem_dst = b.imem_offset;
     l->imem_size = b.imem_size;
     l->dmem_src = b.dmem_offset;
     l->dmem_size = b.dmem_size;
@@ -871,7 +888,7 @@ static const char *nv_prepare_booter(const struct nvidia_card *card,
     l->pkc_offset = b.pkc_data_offset;
     l->engine_mask = b.engine_mask;
     l->ucode_id = b.ucode_id;
-    l->boot_vec = b.imem_offset;
+    l->boot_vec = b.nmem_offset;
     return NULL;
 }
 
