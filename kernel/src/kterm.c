@@ -16,6 +16,11 @@
 #include <mm/malloc.h>
 #include <gfx/wm.h>
 #include <string.h>
+#include <uacpi/uacpi.h>
+#include <uacpi/utilities.h>
+#include <uacpi/namespace.h>
+#include <uacpi/sleep.h>
+#include <uacpi/types.h>
 
 extern uint64_t get_avalible_display_count(void);
 extern struct limine_framebuffer_request dump_of_framebuffer_request;
@@ -205,6 +210,149 @@ static void mount_print_cb(const char *source, const char *target,
 }
 
 /* Диспетчер команд */
+/* ========================================================================= */
+/*                         ПИТАНИЕ И БАТАРЕЯ (uACPI)                          */
+/* ========================================================================= */
+
+#define PWR_UNKNOWN 0xFFFFFFFFull
+
+/* Целое из пакета _BST/_BIF; ok=false, если элемента нет или он не число. */
+static uint64_t pwr_elem(const uacpi_object_array *a, size_t i, bool *ok)
+{
+    uint64_t v = 0;
+    *ok = i < a->count && uacpi_object_get_integer(a->objects[i], &v) == UACPI_STATUS_OK;
+    return *ok ? v : 0;
+}
+
+/* Вычисляет пакет (_BIF/_BST) по пути относительно узла; вернуть NULL при ошибке. */
+static uacpi_object *pwr_eval_pkg(uacpi_namespace_node *n, const char *path,
+                                  uacpi_object_array *arr)
+{
+    uacpi_object *obj = NULL;
+    if (uacpi_eval(n, path, NULL, &obj) != UACPI_STATUS_OK || !obj)
+        return NULL;
+    if (uacpi_object_get_package(obj, arr) != UACPI_STATUS_OK) {
+        uacpi_object_unref(obj);
+        return NULL;
+    }
+    return obj;
+}
+
+static uacpi_iteration_decision pwr_ac_cb(void *user, uacpi_namespace_node *node,
+                                          uint32_t depth)
+{
+    (void)depth;
+    int *count = user;
+    uint64_t online = 0;
+    (*count)++;
+    if (uacpi_eval_integer(node, "_PSR", NULL, &online) == UACPI_STATUS_OK)
+        all_displays_kprint("Адаптер питания: %s\n\r", online ? "подключён" : "отключён");
+    else
+        all_displays_kprint("Адаптер питания: состояние неизвестно\n\r");
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision pwr_bat_cb(void *user, uacpi_namespace_node *node,
+                                           uint32_t depth)
+{
+    (void)depth;
+    int *idx = user;
+    (*idx)++;
+    all_displays_kprint("Батарея %d:\n\r", *idx);
+
+    uacpi_object_array bif, bst;
+    uacpi_object *bif_obj = pwr_eval_pkg(node, "_BIF", &bif);
+    uacpi_object *bst_obj = pwr_eval_pkg(node, "_BST", &bst);
+    if (!bif_obj || !bst_obj) {
+        all_displays_kprint("  данные батареи недоступны (_BIF/_BST)\n\r");
+    } else {
+        bool ok;
+        uint64_t unit = pwr_elem(&bif, 0, &ok);
+        const char *cap_unit = (ok && unit == 1) ? "мАч" : "мВт·ч";
+        uint64_t design = pwr_elem(&bif, 1, &ok);
+        uint64_t full = pwr_elem(&bif, 2, &ok);
+        uint64_t state = pwr_elem(&bst, 0, &ok);
+        uint64_t rate = pwr_elem(&bst, 1, &ok);
+        uint64_t remain = pwr_elem(&bst, 2, &ok);
+        uint64_t volt = pwr_elem(&bst, 3, &ok);
+
+        const char *st;
+        if (state & 0x4)
+            st = "критический уровень";
+        else if (state & 0x2)
+            st = "заряжается";
+        else if (state & 0x1)
+            st = "разряжается";
+        else
+            st = "полностью заряжена / от сети";
+        all_displays_kprint("  состояние: %s\n\r", st);
+
+        if (remain != PWR_UNKNOWN && full != 0 && full != PWR_UNKNOWN)
+            all_displays_kprint("  заряд: %llu%%\n\r", (unsigned long long)(remain * 100 / full));
+        if (remain != PWR_UNKNOWN)
+            all_displays_kprint("  остаток: %llu %s\n\r", (unsigned long long)remain, cap_unit);
+        if (full != PWR_UNKNOWN)
+            all_displays_kprint("  полная ёмкость: %llu %s\n\r", (unsigned long long)full, cap_unit);
+        if (design != PWR_UNKNOWN)
+            all_displays_kprint("  проектная ёмкость: %llu %s\n\r", (unsigned long long)design, cap_unit);
+        if (rate != PWR_UNKNOWN)
+            all_displays_kprint("  скорость разряда/заряда: %llu\n\r", (unsigned long long)rate);
+        if (volt != PWR_UNKNOWN)
+            all_displays_kprint("  напряжение: %llu мВ\n\r", (unsigned long long)volt);
+    }
+    if (bst_obj)
+        uacpi_object_unref(bst_obj);
+    if (bif_obj)
+        uacpi_object_unref(bif_obj);
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void cmd_battery(void)
+{
+    static const char *const bat_hids[] = { "PNP0C0A", NULL };
+    int idx = 0;
+    uacpi_status st = uacpi_find_devices_at(uacpi_namespace_root(), bat_hids,
+                                            pwr_bat_cb, &idx);
+    if (st != UACPI_STATUS_OK)
+        all_displays_kprint("battery: %s\n\r", uacpi_status_to_string(st));
+    if (idx == 0)
+        all_displays_kprint("Батарей не найдено\n\r");
+}
+
+static void cmd_power_status(void)
+{
+    static const char *const ac_hids[] = { "ACPI0003", NULL };
+    int ac = 0;
+    uacpi_find_devices_at(uacpi_namespace_root(), ac_hids, pwr_ac_cb, &ac);
+    if (ac == 0)
+        all_displays_kprint("Адаптер питания не найден\n\r");
+    cmd_battery();
+}
+
+static void cmd_poweroff(void)
+{
+    all_displays_kprint("Выключение...\n\r");
+    uacpi_status st = uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5);
+    if (st != UACPI_STATUS_OK) {
+        all_displays_kprint("poweroff: подготовка S5: %s\n\r", uacpi_status_to_string(st));
+        return;
+    }
+    __asm__ volatile("cli");
+    st = uacpi_enter_sleep_state(UACPI_SLEEP_STATE_S5);
+    /* При успехе сюда не возвращаемся. */
+    all_displays_kprint("poweroff: %s\n\r", uacpi_status_to_string(st));
+    for (;;)
+        __asm__ volatile("hlt");
+}
+
+static void cmd_reboot(void)
+{
+    all_displays_kprint("Перезагрузка...\n\r");
+    uacpi_status st = uacpi_reboot();
+    if (st != UACPI_STATUS_OK)
+        all_displays_kprint("reboot: %s\n\r", uacpi_status_to_string(st));
+}
+
 static void cmd_parts(const char *arg)
 {
     disk_t *only = NULL;
@@ -882,6 +1030,10 @@ static void execute_command(const char *cmd) {
         all_displays_kprint("  pwd          - Print working directory\n\r");
         all_displays_kprint("  parts [disk] - List partitions (MBR/GPT)\n\r");
         all_displays_kprint("  ps           - List processes\n\r");
+        all_displays_kprint("  power        - Питание: адаптер и батарея (uACPI)\n\r");
+        all_displays_kprint("  battery      - Состояние батареи (uACPI)\n\r");
+        all_displays_kprint("  poweroff     - Выключить питание (ACPI S5)\n\r");
+        all_displays_kprint("  reboot       - Перезагрузка (uACPI reset)\n\r");
         all_displays_kprint("  exec <path>  - Run ELF userspace program\n\r");
         all_displays_kprint("  gpu [state|vbios|layout|fwsec yes|gsp yes|outputs|second yes|engines|chan|ce|cursor] - NVIDIA/GSP\n\r");
         all_displays_kprint("  gfx demo     - Window manager/compositor demo (ESC exits)\n\r");
@@ -915,6 +1067,14 @@ static void execute_command(const char *cmd) {
         const char *arg = cmd + 5;
         while (*arg == ' ') arg++;
         cmd_parts(arg);
+    } else if (str_starts_with(cmd, "poweroff")) {
+        cmd_poweroff();
+    } else if (str_starts_with(cmd, "reboot")) {
+        cmd_reboot();
+    } else if (str_starts_with(cmd, "battery")) {
+        cmd_battery();
+    } else if (str_starts_with(cmd, "power")) {
+        cmd_power_status();
     } else if (str_starts_with(cmd, "pwd")) {
         char cwd[256];
         int err = vfs_getcwd(cwd, sizeof(cwd));
