@@ -81,6 +81,7 @@ void partservice_init(void);
 int part_read_table(disk_t *disk, struct part_table_info *out);
 int part_scheme_of(disk_t *disk);
 const char *part_scheme_name(int scheme);
+void part_cache_invalidate(const char *disk_name);
 int part_list(disk_t *disk, struct part_entry *out, int max);
 int part_count(disk_t *disk);
 int part_get_by_index(disk_t *disk, int index, struct part_entry *out);

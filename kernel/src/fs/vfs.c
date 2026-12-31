@@ -254,6 +254,37 @@ static int comp_is(const char *s, size_t len, const char *word)
     return len == wl && !memcmp(s, word, len);
 }
 
+static int dentry_path(struct vfs_dentry *d, char *buf, size_t size);
+
+static struct vfs_mount *mount_by_target(const char *target)
+{
+    for (struct vfs_mount *m = s_mount_list; m; m = m->mnt_next) {
+        if (m->target && !strcmp(m->target, target))
+            return m;
+    }
+    return NULL;
+}
+
+static void resolve_path_append(char *abs, size_t size, const char *comp,
+                                size_t clen)
+{
+    size_t len = strlen(abs);
+    if (len + 1 + clen + 1 > size)
+        return;
+    abs[len] = '/';
+    memcpy(abs + len + 1, comp, clen);
+    abs[len + 1 + clen] = '\0';
+}
+
+static void resolve_path_pop(char *abs)
+{
+    size_t len = strlen(abs);
+    while (len > 0 && abs[len - 1] != '/')
+        len--;
+    if (len > 0)
+        abs[len - 1] = '\0';
+}
+
 static int vfs_resolve(struct vfs_dentry *start, const char *path, int flags,
                        struct walk_state *ws, struct vfs_dentry **out)
 {
@@ -265,6 +296,17 @@ static int vfs_resolve(struct vfs_dentry *start, const char *path, int flags,
     char *p = rest;
     int links = 0;
     int err = 0;
+    /* Абсолютный путь текущей позиции: нужен для пересечения точек
+     * монтирования по пути - walk создаёт свежие дентеры на каждый
+     * проход, и пересечение по указателю дентера не срабатывает. */
+    char curabs[VFS_PATH_MAX];
+    curabs[0] = '\0';
+    if (start != (s_root_mount ? s_root_mount->mnt_root : NULL)) {
+        char tmp[VFS_PATH_MAX];
+        if (dentry_path(start, tmp, sizeof(tmp)) == 0 &&
+            strcmp(tmp, "/") != 0)
+            strcpy(curabs, tmp);
+    }
 
     for (;;) {
         while (*p == '/')
@@ -290,6 +332,7 @@ static int vfs_resolve(struct vfs_dentry *start, const char *path, int flags,
         if (comp_is(comp, clen, "..")) {
             if (cur->d_parent)
                 cur = cur->d_parent;
+            resolve_path_pop(curabs);
             p = after;
             continue;
         }
@@ -299,6 +342,23 @@ static int vfs_resolve(struct vfs_dentry *start, const char *path, int flags,
         if (!S_ISDIR(cur->d_inode->mode)) {
             err = -ENOTDIR;
             break;
+        }
+        /* Пересечение точки монтирования по пути: записи в родительской
+         * ФС может не быть (pivot_root: на флешке нет /dev) - lookup не
+         * нужен, сразу уходим в корень смонтированной ФС. */
+        if (!is_final || (flags & VFS_WALK_FOLLOW_MOUNT)) {
+            char cand[VFS_PATH_MAX];
+            strncpy(cand, curabs, sizeof(cand) - 1);
+            cand[sizeof(cand) - 1] = '\0';
+            resolve_path_append(cand, sizeof(cand), comp, clen);
+            struct vfs_mount *xm =
+                strlen(cand) > strlen(curabs) ? mount_by_target(cand) : NULL;
+            if (xm) {
+                cur = xm->mnt_root;
+                strcpy(curabs, cand);
+                p = after;
+                continue;
+            }
         }
         if (!cur->d_inode->i_op || !cur->d_inode->i_op->lookup) {
             err = -ENOTDIR;
@@ -354,10 +414,13 @@ static int vfs_resolve(struct vfs_dentry *start, const char *path, int flags,
             free(rest);
             rest = nrest;
             p = rest;
-            if (target[0] == '/' && s_root_mount)
+            if (target[0] == '/' && s_root_mount) {
                 cur = s_root_mount->mnt_root;
+                curabs[0] = '\0';
+            }
             continue;
         }
+        resolve_path_append(curabs, sizeof(curabs), comp, clen);
         cur = child;
         struct vfs_mount *m = mount_by_mountpoint(cur);
         if (m && (!is_final || (flags & VFS_WALK_FOLLOW_MOUNT)))
@@ -649,8 +712,9 @@ static int do_mount_fs(struct vfs_fs_type *type, const char *source,
     return 0;
 }
 
-int vfs_mount(const char *source, const char *target, const char *fstype,
-              uint32_t flags, const char *options)
+static int vfs_mount_impl(const char *source, const char *target,
+                          const char *fstype, uint32_t flags,
+                          const char *options, struct vfs_mount **out_mnt)
 {
     if (!target || target[0] == '\0')
         return -EINVAL;
@@ -710,8 +774,16 @@ int vfs_mount(const char *source, const char *target, const char *fstype,
             return last_err;
         }
     }
+    if (out_mnt)
+        *out_mnt = mnt;
     vfs_unlock();
     return 0;
+}
+
+int vfs_mount(const char *source, const char *target, const char *fstype,
+              uint32_t flags, const char *options)
+{
+    return vfs_mount_impl(source, target, fstype, flags, options, NULL);
 }
 
 int vfs_umount(const char *target)
@@ -1673,6 +1745,48 @@ static const char *automount_fs_hint(struct part_entry *e, int scheme,
     }
 }
 
+/* Каталог для точки монтирования через VFS: после pivot_root /mnt может
+ * опираться не на devfs-дерево. Фолбэк на devfs-узлы - для ранней
+ * загрузки, пока корнем ещё является initramfs-devfs. */
+static void vfs_ensure_dir(const char *path)
+{
+    struct vfs_stat st;
+    if (vfs_stat(path, &st) == 0)
+        return;
+    if (vfs_mkdir(path, 0755) != 0)
+        vfsdev_ensure_dir(path);
+}
+
+/* switchroot: смонтированный корневой носитель становится настоящим /,
+ * виртуальные mount'ы старого корня (/dev, /dev/shm, /mnt/...) остаются
+ * в списке и находятся walk'ом по целевому пути, как и после обычного
+ * mount в Linux. Старый корень только отцепляется от списка: память и
+ * суперблок не трогаем (devfs продолжает жить как mount на /dev).
+ * Вызывать без удерживаемого vfs_lock. */
+static void vfs_pivot_root(struct vfs_mount *new_root)
+{
+    if (!new_root || new_root == s_root_mount)
+        return;
+    vfs_lock();
+    struct vfs_mount *old_root = s_root_mount;
+    struct vfs_mount **link = &s_mount_list;
+    while (*link && *link != old_root)
+        link = &(*link)->mnt_next;
+    if (*link)
+        *link = old_root->mnt_next;
+    old_root->mnt_next = NULL;
+    free(old_root->target);
+    old_root->target = strdup("/.old-root");
+    free(new_root->target);
+    new_root->target = strdup("/");
+    s_root_mount = new_root;
+    s_cwd_dentry = new_root->mnt_root;
+    s_cwd_list = NULL;
+    vfs_unlock();
+    kprintf(0, "[vfs] pivot_root: %s is now on /\n\r",
+            new_root->source ? new_root->source : "?");
+}
+
 static void automount_disk(disk_t *disk)
 {
     struct part_table_info info;
@@ -1706,16 +1820,18 @@ static void automount_disk(disk_t *disk)
                 strcpy(tgt, "/");
             else {
                 snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
-                vfsdev_ensure_dir(tgt);
+                vfs_ensure_dir(tgt);
             }
             int r = -ENODEV;
+            struct vfs_mount *rmnt = NULL;
             if (hint)
-                r = vfs_mount(src, tgt, hint, 0, NULL);
+                r = vfs_mount_impl(src, tgt, hint, 0, NULL, &rmnt);
             if (r != 0)
-                r = vfs_mount(src, tgt, NULL, 0, NULL);
+                r = vfs_mount_impl(src, tgt, NULL, 0, NULL, &rmnt);
             if (r != 0 && is_root) {
                 snprintf(tgt, sizeof(tgt), "/mnt/%s", e->name);
-                vfsdev_ensure_dir(tgt);
+                rmnt = NULL;
+                vfs_ensure_dir(tgt);
                 if (hint)
                     r = vfs_mount(src, tgt, hint, 0, NULL);
                 if (r != 0)
@@ -1728,6 +1844,7 @@ static void automount_disk(disk_t *disk)
                 kprintf(0, "[vfs] automount %s on %s (%s)\n\r", src, tgt,
                         part_scheme_name(info.scheme));
                 if (is_root) {
+                    vfs_pivot_root(rmnt);
                     bootcmd_set_root_mounted(true);
                     kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
                 }
@@ -1745,13 +1862,15 @@ static void automount_disk(disk_t *disk)
             strcpy(tgt, "/");
         else {
             snprintf(tgt, sizeof(tgt), "/mnt/%s", disk->name);
-            vfsdev_ensure_dir(tgt);
+            vfs_ensure_dir(tgt);
         }
-        int r = vfs_mount(src, tgt, NULL, 0, NULL);
+        struct vfs_mount *rmnt = NULL;
+        int r = vfs_mount_impl(src, tgt, NULL, 0, NULL, &rmnt);
         if (r == 0) {
             kprintf(0, "[vfs] automount %s on %s (whole disk)\n\r", src,
                     tgt);
             if (is_root) {
+                vfs_pivot_root(rmnt);
                 bootcmd_set_root_mounted(true);
                 kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
             }
@@ -1910,6 +2029,11 @@ void vfs_init(void)
     s_cwd_list = NULL;
     vfs_unlock();
     kprintf(0, "[vfs] devfs mounted on /\n\r");
+    /* devfs и на /dev: после pivot_root на корневой диск этот mount
+     * останется виртуальной ФС нового корня (switchroot из initramfs). */
+    vfsdev_ensure_dir("/dev");
+    if (vfs_mount("devfs", "/dev", "devfs", 0, NULL) == 0)
+        kprintf(0, "[vfs] devfs mounted on /dev\n\r");
     struct disk_collect coll;
     memset(&coll, 0, sizeof(coll));
     disk_foreach(collect_disk_cb, &coll);
@@ -1921,7 +2045,9 @@ void vfs_init(void)
         struct vfs_stat st;
         if (vfs_stat("/dev", &st) != 0)
             vfs_mkdir("/dev", 0755);
-        int r = vfs_mount("devfs", "/dev", "devfs", 0, NULL);
+        int r = mount_by_target("/dev")
+                    ? -EEXIST
+                    : vfs_mount("devfs", "/dev", "devfs", 0, NULL);
         if (r == 0)
             kprintf(0, "[vfs] devfs mounted on /dev\n\r");
         vfs_chdir("/");
