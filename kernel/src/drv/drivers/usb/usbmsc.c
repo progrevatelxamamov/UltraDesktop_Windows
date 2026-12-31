@@ -73,7 +73,10 @@ usb_msc_create_disk(usbdev_t *dev)
 {
 	if (usbdisk_create) {
 		usbdisk_create(dev);
-		MSC_INST(dev)->usbdisk_created = 1;
+		/* Хук мог не создать диск (нет геометрии / malloc): помечаем
+		 * созданным только по факту (хук ставит inst->data). */
+		if (MSC_INST(dev) && MSC_INST(dev)->data)
+			MSC_INST(dev)->usbdisk_created = 1;
 	}
 }
 
@@ -659,6 +662,10 @@ void usb_msc_force_init(usbdev_t *dev, u32 quirks)
 	MSC_INST(dev)->bulk_out = 0;
 	MSC_INST(dev)->usbdisk_created = 0;
 	MSC_INST(dev)->quirks = quirks;
+	/* Локальное отклонение от upstream: поле data (для потребителя) никто
+	 * не инициализирует, а malloc не обнуляет память - наш хук
+	 * usbdisk_create читал мусор и молча не создавал диск (/dev/sdX). */
+	MSC_INST(dev)->data = NULL;
 
 	for (i = 1; i <= dev->num_endp; i++) {
 		if (dev->endpoints[i].endpoint == 0)
@@ -728,6 +735,12 @@ usb_msc_poll(usbdev_t *dev)
 
 	if (usb_msc_test_unit_ready(dev) == USB_MSC_DETACHED)
 		return;
+
+	/* Диск ещё не создан (первая попытка была до готовности/геометрии) -
+	 * повторяем: хук идемпотентен и ничего не сделает при живом диске. */
+	if (msc->ready && !msc->usbdisk_created &&
+	    msc->blocksize && msc->numblocks)
+		usb_msc_create_disk(dev);
 
 	if (!prev_ready && msc->ready) {
 		usb_debug("USB msc: not ready -> ready (lun %d)\n", msc->lun);
