@@ -1,6 +1,7 @@
 // Портировано из ЫвакОС: https://github.com/philipbox-dev/YvakOS.git
 #include <drv/nvidia.h>
 #include <mm/pmm.h>
+#include <mm/vmm.h>
 #include <mm/malloc.h>
 #include <fs/vfs.h>
 #include <scheduler/scheduler.h>
@@ -801,14 +802,22 @@ static void nv_fb_write(const struct nvidia_card *card, uint64_t fb_off,
     const uint32_t PRAMIN_WINDOW = 0x1700, PRAMIN_BASE = 0x700000,
                    PRAMIN_SHIFT = 16, PRAMIN_MASK = 0xFFFF;
     uint64_t bar0 = card->bar0;
+    /* card->bar0 - физический адрес: окно данных PRAMIN мапим через
+     * vmm_map_mmio один раз; прямой VA = phys+0x700000 не замаплен. */
+    volatile uint8_t *win =
+        (volatile uint8_t *)(uintptr_t)vmm_map_mmio(
+            bar0 + PRAMIN_BASE, PRAMIN_MASK + 1,
+            PTE_PRESENT | PTE_WRITABLE | PTE_NX | PTE_CACHE_DISABLE |
+                PTE_WRITE_THROUGH);
+    if (!win)
+        return;
     uint32_t saved = nvidia_reg_read(bar0, PRAMIN_WINDOW);
     while (size) {
         uint64_t room = (PRAMIN_MASK + 1) - (fb_off & PRAMIN_MASK);
         uint64_t chunk = size < room ? size : room;
         nvidia_reg_write(bar0, PRAMIN_WINDOW,
                          (uint32_t)(fb_off >> PRAMIN_SHIFT));
-        memcpy((void *)(bar0 + PRAMIN_BASE + (fb_off & PRAMIN_MASK)), src,
-               (size_t)chunk);
+        memcpy((void *)(win + (fb_off & PRAMIN_MASK)), src, (size_t)chunk);
         fb_off += chunk;
         src += chunk;
         size -= chunk;
