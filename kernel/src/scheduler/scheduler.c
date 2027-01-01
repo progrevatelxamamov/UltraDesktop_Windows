@@ -185,18 +185,69 @@ uint64_t sched_spawn(void (*fn)(void *), void *arg, uint32_t priority) {
 
 static uint64_t g_acct_last_ns;
 
+/* Idle и loadavg. Idle - время, когда готовых потоков нет и выполняется
+ * загрузочный поток (g_boot_thread). Loadavg - как в Linux: шаг 5 с,
+ * 11 бит дроби, экспоненты 1/5/15 минут. */
+static uint64_t g_idle_ns;
+static thread_t *g_boot_thread;
+static uint64_t g_load[3];
+static uint64_t g_load_next_ns;
+static uint32_t g_nr_running_last;
+#define SCHED_LOAD_FSHIFT 11
+#define SCHED_LOAD_FIXED1 (1ULL << SCHED_LOAD_FSHIFT)
+static const uint64_t g_load_exp[3] = { 1884, 2014, 2037 };
+
+static void sched_loadavg_tick(uint64_t now) {
+    uint32_t n = 0;
+    if (g_load_next_ns == 0) {
+        g_load_next_ns = now + 5000000000ULL;
+        return;
+    }
+    if (now < g_load_next_ns)
+        return;
+    g_load_next_ns = now + 5000000000ULL;
+    for (thread_t *t = g_ready_head; t; t = t->ready_next) n++;
+    if (g_current_thread && g_current_thread != g_boot_thread &&
+        g_current_thread->state == THREAD_STATE_RUNNING)
+        n++;
+    g_nr_running_last = n;
+    for (int i = 0; i < 3; i++) {
+        uint64_t active = (uint64_t)n * SCHED_LOAD_FIXED1;
+        g_load[i] = (g_load[i] * g_load_exp[i] +
+                     active * (SCHED_LOAD_FIXED1 - g_load_exp[i])) >> SCHED_LOAD_FSHIFT;
+    }
+}
+
+uint64_t sched_get_idle_ns(void) {
+    return g_idle_ns;
+}
+
+void sched_get_loadavg(uint64_t out[3], uint32_t *running) {
+    if (out) {
+        out[0] = g_load[0];
+        out[1] = g_load[1];
+        out[2] = g_load[2];
+    }
+    if (running)
+        *running = g_nr_running_last;
+}
+
 void sched_tick(struct interrupt_frame *frame) {
     g_tick_count++;
 
-    /* Учёт CPU-времени процесса: прошедшее с прошлого тика время текущему процессу. */
+    /* Учёт CPU-времени процесса и idle: прошедшее с прошлого тика время. */
+    uint64_t now = sched_get_time_ns();
     {
-        uint64_t now = sched_get_time_ns();
         uint64_t d = now - g_acct_last_ns;
         g_acct_last_ns = now;
-        if (g_acct_last_ns && d < 1000000000ULL && g_current_thread &&
-            g_current_thread->process)
-            g_current_thread->process->cpu_ns += d;
+        if (g_acct_last_ns && d < 1000000000ULL && g_current_thread) {
+            if (g_current_thread->process)
+                g_current_thread->process->cpu_ns += d;
+            else if (g_current_thread == g_boot_thread && !g_ready_head)
+                g_idle_ns += d;
+        }
     }
+    sched_loadavg_tick(now);
 
     thread_t *cur = g_current_thread;
 
@@ -216,6 +267,7 @@ void sched_tick(struct interrupt_frame *frame) {
         cur->saved_rsp = (uint64_t)frame;
         xarray_set(&g_threads, cur->tid, cur);
         g_current_thread = cur;
+        g_boot_thread = cur;
         sched_apply_thread_context(cur);
     } else {
         cur->frame = frame;
