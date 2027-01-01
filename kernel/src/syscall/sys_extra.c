@@ -1241,6 +1241,31 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
 
 /* ---------- statx ---------- */
 
+/* newfstatat(dirfd, path, buf, flags): путь относительно dirfd, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW. */
+int64_t sys_newfstatat(struct process *p, uint64_t dirfd, uint64_t path_addr,
+                       uint64_t buf_addr, uint64_t flags)
+{
+    char rel[256];
+    char apath[512];
+    struct vfs_stat st;
+    int r;
+    if (flags & ~(uint64_t)(AT_SYMLINK_NOFOLLOW_L | AT_EMPTY_PATH_L))
+        return -EINVAL;
+    r = read_user_path(p, path_addr, rel, sizeof(rel));
+    if (r < 0)
+        return r;
+    r = resolve_at(p, dirfd, rel, flags, apath, sizeof(apath));
+    if (r < 0)
+        return r;
+    if (flags & AT_SYMLINK_NOFOLLOW_L)
+        r = vfs_lstat(apath, &st);
+    else
+        r = vfs_stat(apath, &st);
+    if (r < 0)
+        return r;
+    return linux_copy_stat(p, buf_addr, &st);
+}
+
 int64_t sys_statx(struct process *p, uint64_t dirfd, uint64_t path_addr,
                   uint64_t flags, uint64_t mask, uint64_t buf_addr)
 {

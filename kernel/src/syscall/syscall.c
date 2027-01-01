@@ -1583,26 +1583,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = p ? sys_openat(p, a1, a2, a3, a4) : -EBADF;
         break;
     case SYS_newfstatat: {
-        /* dirfd относительных путей не поддержан: только AT_FDCWD/-абсолют. */
-        if (!p) {
-            ret = -EBADF;
-            break;
-        }
-        char upath[256];
-        int r = sys_strncpy_from_user(p, upath,
-                                      (const char *)(uintptr_t)a2,
-                                      sizeof(upath));
-        if (r < 0) {
-            ret = r;
-            break;
-        }
-        if (upath[0] != '/' &&
-            (int64_t)a1 != -100 /* AT_FDCWD */ &&
-            process_fd_get(p, (int)a1) == NULL) {
-            ret = -EBADF;
-            break;
-        }
-        ret = sys_stat_path(p, (uint64_t)a2, a3, !(a4 & 0x100 /*AT_SYMLINK_NOFOLLOW*/));
+        /* dirfd учитывается для относительных путей (resolve_at). */
+        ret = p ? sys_newfstatat(p, a1, a2, a3, a4) : -EBADF;
         break;
     }
     case SYS_readv:
