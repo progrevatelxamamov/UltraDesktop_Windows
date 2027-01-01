@@ -1,6 +1,6 @@
-/* /sys/class/net: сетевые интерфейсы lwIP по стандарту Linux (упрощённо).
+/* /sys/class/net: сетевые интерфейсы по стандарту Linux (упрощённо).
  *
- *   class/net/<имя>/ (имя = netif->name + netif->num, например en0)
+ *   class/net/eth<N>/   N - порядковый номер в списке интерфейсов lwIP
  *       address    MAC в формате xx:xx:xx:xx:xx:xx
  *       mtu        размер MTU
  *       operstate  up / down (интерфейс поднят и есть линк)
@@ -8,8 +8,8 @@
  *       type       1 (Ethernet)
  *       ifindex    номер интерфейса (netif_get_index)
  *
- * Интерфейс в ctx передаётся указателем на struct netif: записи живут, пока
- * живёт драйвер, который его создал. */
+ * В ctx передаётся указатель на struct netif, но перед каждым обращением он
+ * сверяется со списком netif_list: если интерфейс исчез, файлы пустые. */
 
 #include <fs/vfs_virt.h>
 #include <lwip/netif.h>
@@ -17,10 +17,20 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Интерфейс, если он ещё есть в netif_list, иначе NULL. */
+static const struct netif *net_valid(void *ctx)
+{
+    const struct netif *want = (const struct netif *)ctx;
+    for (const struct netif *n = netif_list; n; n = n->next)
+        if (n == want)
+            return n;
+    return NULL;
+}
+
 static void gen_address(struct vfs_virt_out *o, void *ctx)
 {
-    const struct netif *n = (const struct netif *)ctx;
-    if (n->hwaddr_len < 6)
+    const struct netif *n = net_valid(ctx);
+    if (!n || n->hwaddr_len < 6)
         return;
     vfs_virt_printf(o, "%02x:%02x:%02x:%02x:%02x:%02x\n", n->hwaddr[0], n->hwaddr[1],
                     n->hwaddr[2], n->hwaddr[3], n->hwaddr[4], n->hwaddr[5]);
@@ -28,21 +38,23 @@ static void gen_address(struct vfs_virt_out *o, void *ctx)
 
 static void gen_mtu(struct vfs_virt_out *o, void *ctx)
 {
-    const struct netif *n = (const struct netif *)ctx;
-    vfs_virt_printf(o, "%u\n", (unsigned)n->mtu);
+    const struct netif *n = net_valid(ctx);
+    if (n)
+        vfs_virt_printf(o, "%u\n", (unsigned)n->mtu);
 }
 
 static void gen_operstate(struct vfs_virt_out *o, void *ctx)
 {
-    const struct netif *n = (const struct netif *)ctx;
-    int up = netif_is_up(n) && netif_is_link_up(n);
-    vfs_virt_puts(o, up ? "up\n" : "down\n");
+    const struct netif *n = net_valid(ctx);
+    if (n)
+        vfs_virt_puts(o, (netif_is_up(n) && netif_is_link_up(n)) ? "up\n" : "down\n");
 }
 
 static void gen_carrier(struct vfs_virt_out *o, void *ctx)
 {
-    const struct netif *n = (const struct netif *)ctx;
-    vfs_virt_printf(o, "%d\n", netif_is_link_up(n) ? 1 : 0);
+    const struct netif *n = net_valid(ctx);
+    if (n)
+        vfs_virt_printf(o, "%d\n", netif_is_link_up(n) ? 1 : 0);
 }
 
 static void gen_type(struct vfs_virt_out *o, void *ctx)
@@ -53,8 +65,9 @@ static void gen_type(struct vfs_virt_out *o, void *ctx)
 
 static void gen_ifindex(struct vfs_virt_out *o, void *ctx)
 {
-    const struct netif *n = (const struct netif *)ctx;
-    vfs_virt_printf(o, "%u\n", (unsigned)netif_get_index(n));
+    const struct netif *n = net_valid(ctx);
+    if (n)
+        vfs_virt_printf(o, "%u\n", (unsigned)netif_get_index(n));
 }
 
 static void net_if_list(struct vfs_virt_lister *l, void *ctx)
@@ -70,10 +83,11 @@ static void net_if_list(struct vfs_virt_lister *l, void *ctx)
 static void net_class_list(struct vfs_virt_lister *l, void *ctx)
 {
     struct netif *n;
+    unsigned idx = 0;
     (void)ctx;
-    for (n = netif_list; n; n = n->next) {
-        char name[24];
-        snprintf(name, sizeof(name), "%c%c%u", n->name[0], n->name[1], (unsigned)n->num);
+    for (n = netif_list; n; n = n->next, idx++) {
+        char name[16];
+        snprintf(name, sizeof(name), "eth%u", idx);
         vfs_virt_emit_dir(l, name, net_if_list, n);
     }
 }

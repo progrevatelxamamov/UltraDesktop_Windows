@@ -216,6 +216,14 @@ inout_device_t *inout_device_register(inout_dev_type_t type, const char *model, 
 
     dev->type = type;
     dev->priv = priv;
+    {
+        size_t mi = 0;
+        while (model && model[mi] && mi < sizeof(dev->model) - 1) {
+            dev->model[mi] = model[mi];
+            mi++;
+        }
+        dev->model[mi] = '\0';
+    }
     dev->set_leds = NULL;
     dev->id = s_dev_counts[type]++;
 

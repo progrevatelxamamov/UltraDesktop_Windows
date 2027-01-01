@@ -197,10 +197,33 @@ static void drv_devs_cb(device_t *d, void *ctx)
     vfs_virt_emit_link(c->l, addr, dev_link, (void *)(uintptr_t)d->handle);
 }
 
+struct drv_check {
+    const driver_t *want;
+    int ok;
+};
+
+static void drv_check_cb(driver_t *drv, void *ctx)
+{
+    struct drv_check *c = (struct drv_check *)ctx;
+    if (drv == c->want)
+        c->ok = 1;
+}
+
+/* Драйвер из ctx, если он всё ещё зарегистрирован, иначе NULL. */
+static driver_t *driver_valid(void *ctx)
+{
+    struct drv_check c = { (const driver_t *)ctx, 0 };
+    drvm_foreach(drv_check_cb, &c);
+    return c.ok ? (driver_t *)ctx : NULL;
+}
+
 static void drv_dir_list(struct vfs_virt_lister *l, void *ctx)
 {
-    struct drv_devs c = { (driver_t *)ctx, l };
-    drvf_foreach(drv_devs_cb, &c);
+    struct drv_devs c;
+    c.drv = driver_valid(ctx);
+    c.l = l;
+    if (c.drv)
+        drvf_foreach(drv_devs_cb, &c);
 }
 
 static void pci_drivers_cb(driver_t *drv, void *ctx)

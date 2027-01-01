@@ -13,11 +13,16 @@
 #include <services/hal_apic.h>
 #include <services/battery.h>
 #include <stb.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
 
-static void gen_cpu_online(struct vfs_virt_out *o, void *ctx)
+/* devices/system/cpu: online/present и каталоги cpu<N>. ctx - номер CPU
+ * (или CPU_NONE для файлов верхнего уровня). */
+#define CPU_NONE ((uintptr_t)-1)
+
+static void gen_cpu_range(struct vfs_virt_out *o, void *ctx)
 {
     unsigned n = (unsigned)g_lapic_count;
     (void)ctx;
@@ -25,6 +30,33 @@ static void gen_cpu_online(struct vfs_virt_out *o, void *ctx)
         vfs_virt_puts(o, "0\n");
     else
         vfs_virt_printf(o, "0-%u\n", n - 1);
+}
+
+/* Все CPU из списка LAPIC считаем онлайн: ядро поднимает их при старте. */
+static void gen_cpu_online_one(struct vfs_virt_out *o, void *ctx)
+{
+    (void)ctx;
+    vfs_virt_puts(o, "1\n");
+}
+
+static void cpu_one_list(struct vfs_virt_lister *l, void *ctx)
+{
+    /* cpu0 в Linux не имеет online: его нельзя выключить. */
+    if ((uintptr_t)ctx != 0)
+        vfs_virt_emit_file(l, "online", gen_cpu_online_one, ctx);
+}
+
+static void cpu_root_list(struct vfs_virt_lister *l, void *ctx)
+{
+    unsigned n = (unsigned)g_lapic_count;
+    (void)ctx;
+    vfs_virt_emit_file(l, "online", gen_cpu_range, (void *)CPU_NONE);
+    vfs_virt_emit_file(l, "present", gen_cpu_range, (void *)CPU_NONE);
+    for (unsigned i = 0; i < (n ? n : 1); i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "cpu%u", i);
+        vfs_virt_emit_dir(l, name, cpu_one_list, (void *)(uintptr_t)i);
+    }
 }
 
 /* ---------- блочные устройства ---------- */
@@ -126,14 +158,19 @@ static void blk_root_list(struct vfs_virt_lister *l, void *ctx)
 void vfs_sysfs_pci_register(void);
 void vfs_sysfs_net_register(void);
 void vfs_sysfs_misc_register(void);
+void vfs_sysfs_input_register(void);
+void vfs_sysfs_usb_register(void);
+void vfs_sysfs_drm_register(void);
 
 void vfs_sysfs_register(void)
 {
-    vfs_virt_file(VIRT_FS_SYS, "devices/system/cpu/online", gen_cpu_online, NULL);
-    vfs_virt_file(VIRT_FS_SYS, "devices/system/cpu/present", gen_cpu_online, NULL);
+    vfs_virt_dir(VIRT_FS_SYS, "devices/system/cpu", cpu_root_list, NULL);
     vfs_virt_dir(VIRT_FS_SYS, "block", blk_root_list, NULL);
     battery_sysfs_register();
     vfs_sysfs_pci_register();
     vfs_sysfs_net_register();
     vfs_sysfs_misc_register();
+    vfs_sysfs_input_register();
+    vfs_sysfs_usb_register();
+    vfs_sysfs_drm_register();
 }
