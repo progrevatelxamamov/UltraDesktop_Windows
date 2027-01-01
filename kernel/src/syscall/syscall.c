@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <klog.h>
 #include <cpu/msr.h>
+#include <services/globaltimeservice.h>
 
 extern void syscall_entry_asm(void);
 
@@ -1305,7 +1306,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             int64_t sec;
             int64_t nsec;
         } ts;
-        uint64_t now = sched_get_time_ns();
+        /* CLOCK_REALTIME(0), REALTIME_COARSE(5), TAI(11) - настенное время; остальные - монотонные */
+        uint64_t now = (a1 == 0 || a1 == 5 || a1 == 11) ? sys_realtime_ns() : sched_get_time_ns();
         ts.sec = (int64_t)(now / 1000000000ULL);
         ts.nsec = (int64_t)(now % 1000000000ULL);
         ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &ts, sizeof(ts));
@@ -1316,7 +1318,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             int64_t sec;
             int64_t usec;
         } tv;
-        uint64_t now = sched_get_time_ns();
+        uint64_t now = sys_realtime_ns();
         tv.sec = (int64_t)(now / 1000000000ULL);
         tv.usec = (int64_t)((now % 1000000000ULL) / 1000);
         ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, &tv, sizeof(tv));
@@ -1725,6 +1727,36 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             break;
         }
         ret = sys_at_common(p, SYS_faccessat, a1, a2, a3, a4 & ~0x200ULL, a5, a6);
+        break;
+    }
+    case SYS_time: {
+        int64_t sec = (int64_t)(sys_realtime_ns() / 1000000000ULL);
+        ret = sec;
+        if (a1 && sys_copy_to_user(p, (void *)(uintptr_t)a1, &sec, sizeof(sec)) != 0)
+            ret = -EFAULT;
+        break;
+    }
+    case SYS_settimeofday: {
+        /* Только root. Микросекунды не сохраняются: база времени в секундах. */
+        int64_t tv[2];
+        if (!p || p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        if (!a1) {
+            ret = 0;
+            break;
+        }
+        if (sys_copy_from_user(p, tv, (const void *)(uintptr_t)a1, sizeof(tv)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) {
+            ret = -EINVAL;
+            break;
+        }
+        time_set_realtime_epoch(tv[0]);
+        ret = 0;
         break;
     }
     case SYS_utime:

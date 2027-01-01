@@ -225,6 +225,8 @@ struct syscall_regs {
 #define SYS_getpriority     140
 #define SYS_setpriority     141
 #define SYS_clock_getres    229
+#define SYS_time            201
+#define SYS_settimeofday    164
 #define SYS_geteuid         107
 #define SYS_getegid         108
 #define SYS_sync            162
@@ -271,6 +273,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
 
 /* Общие помощники пользователям (реализованы в syscall.c). */
 bool sys_user_range_ok(struct process *p, uint64_t addr, uint64_t size);
+/* Настенное время (UTC, нс от эпохи). Без RTC - аптайм. */
+uint64_t sys_realtime_ns(void);
 int sys_copy_from_user(struct process *p, void *dst, const void *src,
                        size_t n);
 int sys_copy_to_user(struct process *p, void *dst, const void *src, size_t n);
