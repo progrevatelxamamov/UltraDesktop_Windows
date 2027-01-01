@@ -94,4 +94,7 @@
 #define MEMP_NUM_TCP_PCB            32
 #define MEMP_NUM_TCP_PCB_LISTEN     16
 
+/* SO_RCVTIMEO: нужен recvmmsg с таймаутом (блокировка на сокете, без опроса). */
+#define LWIP_SO_RCVTIMEO            1
+
 #endif /* LWIP_HDR_LWIPOPTS_H */

@@ -2578,6 +2578,61 @@ int64_t sys_sendmmsg(struct process *p, uint64_t fd, uint64_t vec,
     return (int64_t)done;
 }
 
+/* recvmmsg: таймаут. Для сокетов lwip ставится SO_RCVTIMEO на сам сокет
+ * (блокировка с таймаутом в стеке); для остальных fd - опрос без блокировки. */
+static int64_t recvmmsg_loop(struct process *p, uint64_t fd, uint64_t vec,
+                             uint64_t vlen, uint64_t flags, bool has_timeout,
+                             uint64_t deadline, bool use_so, int lwip_fd,
+                             uint32_t *out_done)
+{
+    uint32_t done = 0;
+    for (uint64_t i = 0; i < vlen; i++) {
+        uint64_t addr = vec + i * sizeof(struct linux_mmsghdr);
+        uint64_t f = flags;
+        /* MSG_WAITFORONE: первое сообщение ждём, остальные без ожидания. */
+        if (done > 0 && (flags & LMSG_WAITFORONE))
+            f |= LMSG_DONTWAIT;
+        int64_t n;
+        if (has_timeout && use_so) {
+            uint64_t now = time_get_uptime_ns();
+            if (now >= deadline && done > 0)
+                break;
+            uint64_t rem = now >= deadline ? 0 : deadline - now;
+            struct timeval tv;
+            tv.tv_sec = (long)(rem / 1000000000ULL);
+            tv.tv_usec = (long)((rem % 1000000000ULL) / 1000ULL);
+            if (tv.tv_sec == 0 && tv.tv_usec == 0)
+                tv.tv_usec = 1; /* 0 у lwip означает «без таймаута» */
+            lwip_setsockopt(lwip_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            n = sys_recvmsg(p, fd, addr, f);
+        } else {
+            for (;;) {
+                n = sys_recvmsg(p, fd, addr, has_timeout ? (f | LMSG_DONTWAIT) : f);
+                if (n != -EAGAIN || !has_timeout || (f & LMSG_DONTWAIT))
+                    break;
+                if (time_get_uptime_ns() >= deadline)
+                    break;
+                sched_yield();
+            }
+        }
+        if (n < 0) {
+            *out_done = done;
+            return done ? (int64_t)done : n;
+        }
+        uint32_t len = (uint32_t)n;
+        if (sys_copy_to_user(p, (void *)(uintptr_t)(addr + offsetof(struct linux_mmsghdr, msg_len)),
+                             &len, sizeof(len)) != 0) {
+            *out_done = done;
+            return done ? (int64_t)done : -EFAULT;
+        }
+        done++;
+        if (has_timeout && time_get_uptime_ns() >= deadline)
+            break;
+    }
+    *out_done = done;
+    return (int64_t)done;
+}
+
 int64_t sys_recvmmsg(struct process *p, uint64_t fd, uint64_t vec,
                      uint64_t vlen, uint64_t flags, uint64_t timeout)
 {
@@ -2596,32 +2651,25 @@ int64_t sys_recvmmsg(struct process *p, uint64_t fd, uint64_t vec,
                    (uint64_t)ts[1];
         has_timeout = true;
     }
+    struct open_file_desc *sfd = process_fd_get(p, (int)fd);
+    bool use_so = has_timeout && sfd && sfd->kind == OFD_KIND_SOCKET &&
+                  sfd->lwip_sock >= 0;
+    int lwip_fd = use_so ? sfd->lwip_sock : -1;
+    /* Сохраняем прежний SO_RCVTIMEO сокета и восстанавливаем после. */
+    struct timeval old_tv;
+    socklen_t old_len = sizeof(old_tv);
+    bool have_old = false;
+    if (use_so && lwip_getsockopt(lwip_fd, SOL_SOCKET, SO_RCVTIMEO, &old_tv,
+                                  &old_len) == 0)
+        have_old = true;
     uint32_t done = 0;
-    for (uint64_t i = 0; i < vlen; i++) {
-        uint64_t addr = vec + i * sizeof(struct linux_mmsghdr);
-        uint64_t f = flags;
-        /* MSG_WAITFORONE: первое сообщение ждём, остальные без ожидания. */
-        if (done > 0 && (flags & LMSG_WAITFORONE))
-            f |= LMSG_DONTWAIT;
-        int64_t n;
-        for (;;) {
-            /* С таймаутом опрашиваем без блокировки, иначе ядро бы заблокировалось. */
-            n = sys_recvmsg(p, fd, addr, has_timeout ? (f | LMSG_DONTWAIT) : f);
-            if (n != -EAGAIN || !has_timeout || (f & LMSG_DONTWAIT))
-                break;
-            if (time_get_uptime_ns() >= deadline)
-                break;
-            sched_yield();
-        }
-        if (n < 0)
-            return done ? (int64_t)done : n;
-        uint32_t len = (uint32_t)n;
-        if (sys_copy_to_user(p, (void *)(uintptr_t)(addr + offsetof(struct linux_mmsghdr, msg_len)),
-                             &len, sizeof(len)) != 0)
-            return done ? (int64_t)done : -EFAULT;
-        done++;
-        if (has_timeout && time_get_uptime_ns() >= deadline)
-            break;
+    int64_t r = recvmmsg_loop(p, fd, vec, vlen, flags, has_timeout, deadline,
+                              use_so, lwip_fd, &done);
+    if (use_so && have_old)
+        lwip_setsockopt(lwip_fd, SOL_SOCKET, SO_RCVTIMEO, &old_tv, old_len);
+    else if (use_so) {
+        struct timeval zero = {0, 0};
+        lwip_setsockopt(lwip_fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof(zero));
     }
-    return (int64_t)done;
+    return r;
 }
