@@ -215,7 +215,7 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	PATH=$$PATH:/usr/sbin:/sbin command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 не найден: нужен e2fsprogs"; exit 1; }
 	STG=$$(mktemp -d); trap "rm -rf $$STG $(IMAGE_NAME).root.ext4" EXIT; \
 	cp -a osdata/. $$STG/ && \
-	PATH=$$PATH:/usr/sbin:/sbin mkfs.ext4 -q -F -L ultraroot -O ^metadata_csum,^64bit -E root_owner=0:0 -d $$STG $(IMAGE_NAME).root.ext4 $$(( $(ROOT_PART_SECTORS) / 2 ))k && \
+	PATH=$$PATH:/usr/sbin:/sbin mkfs.ext4 -q -F -L ultraroot -O ^metadata_csum,^64bit,^resize_inode -E root_owner=0:0 -d $$STG $(IMAGE_NAME).root.ext4 $$(( $(ROOT_PART_SECTORS) / 2 ))k && \
 	dd if=$(IMAGE_NAME).root.ext4 of=$(IMAGE_NAME).img bs=512 seek=$(ROOT_PART_START) conv=notrunc status=none
 
 # make write_image /dev/sdX   (или: make write_image DEV=/dev/sdX)
