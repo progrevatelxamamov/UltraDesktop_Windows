@@ -145,6 +145,8 @@ struct process {
     char cwd[PROCESS_PATH_MAX];
     char exepath[PROCESS_PATH_MAX];
     int exit_code;
+    uint64_t cpu_ns;                   /* приблизительное CPU-время процесса (по тикам) */
+    uint64_t child_cpu_ns;             /* CPU-время уже собранных детей (для RUSAGE_CHILDREN) */
     bool exited;
     bool destroyed;
     int thread_count;
@@ -241,6 +243,10 @@ int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
 /* Расширенное ожидание: *sig_out = signo смерти сигналом (0 - обычный exit),
    *stop_out = signo остановки (0 - нет). Возврат как у process_child_wait,
    плюс 2 = ребёнок остановлен (WUNTRACED). */
+#define PROCESS_WAIT_NOWAIT 0x01000000 /* waitid WNOWAIT: не собирать ребёнка */
+int process_child_wait_full(struct process *parent, uint64_t pid, int options,
+                            int *code_out, uint64_t *pid_out, int *sig_out,
+                            int *stop_out, uint64_t *cpu_ns_out);
 int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
                           int *code_out, uint64_t *pid_out, int *sig_out,
                           int *stop_out);

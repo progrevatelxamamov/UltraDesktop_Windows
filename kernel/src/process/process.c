@@ -1286,9 +1286,9 @@ static void wait_trace_scan_cb(struct process *x, void *vctx)
     }
 }
 
-int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
-                          int *code_out, uint64_t *pid_out, int *sig_out,
-                          int *stop_out)
+int process_child_wait_full(struct process *parent, uint64_t pid, int options,
+                            int *code_out, uint64_t *pid_out, int *sig_out,
+                            int *stop_out, uint64_t *cpu_ns_out)
 {
     struct process *c = NULL;
     const bool any_all = (pid == (uint64_t)-1);
@@ -1366,7 +1366,10 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
     if (!c)
         return -ECHILD;
     if (signo_stopped) {
-        c->stop_reported = true;
+        if (!(options & PROCESS_WAIT_NOWAIT))
+            c->stop_reported = true;
+        if (cpu_ns_out)
+            *cpu_ns_out = c->cpu_ns + c->child_cpu_ns;
         if (stop_out)
             *stop_out = signo_stopped;
         if (pid_out)
@@ -1379,9 +1382,23 @@ int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
         *sig_out = c->exit_signal;
     if (pid_out)
         *pid_out = c->pid;
+    if (options & PROCESS_WAIT_NOWAIT)
+        return 1; /* ребёнок остаётся ждать следующего wait */
+    if (cpu_ns_out)
+        *cpu_ns_out = c->cpu_ns + c->child_cpu_ns;
+    if (parent)
+        parent->child_cpu_ns += c->cpu_ns + c->child_cpu_ns;
     destroy_contents(c);
     process_free_shell(c);
     return 1;
+}
+
+int process_child_wait_ex(struct process *parent, uint64_t pid, int options,
+                          int *code_out, uint64_t *pid_out, int *sig_out,
+                          int *stop_out)
+{
+    return process_child_wait_full(parent, pid, options, code_out, pid_out,
+                                   sig_out, stop_out, NULL);
 }
 
 int process_child_wait(struct process *parent, uint64_t pid, int *code_out,

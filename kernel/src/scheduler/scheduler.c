@@ -183,8 +183,20 @@ uint64_t sched_spawn(void (*fn)(void *), void *arg, uint32_t priority) {
 /* Tick                                                                       */
 /* ------------------------------------------------------------------------- */
 
+static uint64_t g_acct_last_ns;
+
 void sched_tick(struct interrupt_frame *frame) {
     g_tick_count++;
+
+    /* Учёт CPU-времени процесса: прошедшее с прошлого тика время текущему процессу. */
+    {
+        uint64_t now = sched_get_time_ns();
+        uint64_t d = now - g_acct_last_ns;
+        g_acct_last_ns = now;
+        if (g_acct_last_ns && d < 1000000000ULL && g_current_thread &&
+            g_current_thread->process)
+            g_current_thread->process->cpu_ns += d;
+    }
 
     thread_t *cur = g_current_thread;
 
