@@ -1320,24 +1320,64 @@ static void sigmask_swap_end(struct sigmask_swap *sw)
     sw->active = false;
 }
 
+/* Ожидание -> миллисекунды, округление вверх. Огромные сроки ограничиваем
+   (~34 года), чтобы не переполнить int64 при умножении на 1000. */
+#define WAIT_MS_MAX (1LL << 40)
+
+static int64_t wait_ms_from(int64_t sec, int64_t sub, int64_t sub_div)
+{
+    if (sec > (1LL << 30))
+        return WAIT_MS_MAX;
+    return sec * 1000 + (sub + sub_div - 1) / sub_div;
+}
+
+/* struct timespec {сек, нс}: NULL -> -1 (бесконечно), неверные поля -> EINVAL. */
+static int user_timespec_ms(struct process *p, uint64_t addr, int64_t *ms)
+{
+    int64_t ts[2];
+    if (!addr) {
+        *ms = -1;
+        return 0;
+    }
+    if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)addr, 16) != 0)
+        return -EFAULT;
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL)
+        return -EINVAL;
+    *ms = wait_ms_from(ts[0], ts[1], 1000000);
+    return 0;
+}
+
+/* struct timeval {сек, мкс}: NULL -> -1, неверные поля -> EINVAL. */
+static int user_timeval_ms(struct process *p, uint64_t addr, int64_t *ms)
+{
+    int64_t tv[2];
+    if (!addr) {
+        *ms = -1;
+        return 0;
+    }
+    if (sys_copy_from_user(p, tv, (const void *)(uintptr_t)addr, 16) != 0)
+        return -EFAULT;
+    if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000LL)
+        return -EINVAL;
+    *ms = wait_ms_from(tv[0], tv[1], 1000);
+    return 0;
+}
+
 static int64_t ppoll_common(struct process *p, uint64_t fds, uint64_t nfds,
                              uint64_t ts_addr)
 {
     int64_t ms = -1;
-    if (ts_addr) {
-        int64_t ts[2];
-        if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)ts_addr,
-                               16) != 0)
-            return -EFAULT;
-        ms = ts[0] * 1000 + ts[1] / 1000000;
-    }
+    int rt = user_timespec_ms(p, ts_addr, &ms);
+    if (rt)
+        return rt;
     return sys_poll(p, fds, nfds, (uint64_t)ms);
 }
 
 int64_t sys_ppoll(struct process *p, uint64_t fds, uint64_t nfds,
                   uint64_t ts_addr, uint64_t sigmask, uint64_t sigsetsize)
 {
-    (void)sigsetsize; /* Linux передаёт 8 байт маски */
+    if (sigmask && sigsetsize != 8) /* Linux: ядро принимает ровно 8 байт маски */
+        return -EINVAL;
     struct sigmask_swap sw;
     int r = sigmask_swap_begin(p, sigmask, &sw);
     if (r)
@@ -1423,13 +1463,9 @@ int64_t sys_select(struct process *p, uint64_t nfds, uint64_t readfds,
                    uint64_t writefds, uint64_t exceptfds, uint64_t tv_addr)
 {
     int64_t timeout_ms = -1;
-    int64_t tv0[2] = {0, 0}; /* struct timeval: сек, мкс */
-    if (tv_addr) {
-        if (sys_copy_from_user(p, tv0, (const void *)(uintptr_t)tv_addr,
-                               16) != 0)
-            return -EFAULT;
-        timeout_ms = tv0[0] * 1000 + tv0[1] / 1000;
-    }
+    int rt = user_timeval_ms(p, tv_addr, &timeout_ms);
+    if (rt)
+        return rt;
     return select_common(p, nfds, readfds, writefds, exceptfds, tv_addr, timeout_ms);
 }
 
@@ -1439,12 +1475,9 @@ int64_t sys_pselect6(struct process *p, uint64_t nfds, uint64_t readfds,
                      uint64_t sigdesc)
 {
     int64_t timeout_ms = -1;
-    int64_t ts[2] = {0, 0};
-    if (ts_addr) {
-        if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)ts_addr, 16) != 0)
-            return -EFAULT;
-        timeout_ms = ts[0] * 1000 + ts[1] / 1000000;
-    }
+    int rt = user_timespec_ms(p, ts_addr, &timeout_ms);
+    if (rt)
+        return rt;
     uint64_t desc[2] = {0, 0};
     uint64_t mask_addr = 0;
     if (sigdesc) {
