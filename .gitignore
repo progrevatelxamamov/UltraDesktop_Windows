@@ -14,3 +14,5 @@
 # sh (popen для xkbcomp) и мост udx11 лежат в git, Makefile их пересобирает.
 !/osdata/bin/sh
 !/osdata/bin/udx11
+# bash (копия хостового /bin/bash, glibc 2.36) и libtinfo.so.6 для оболочки в образе.
+!/osdata/bin/bash
