@@ -65,9 +65,9 @@
 #define DT_PREINIT_ARRAY  32
 #define DT_PREINIT_ARRAYSZ 33
 #define DT_GNU_HASH       0x6FFFFEF5
-#define DT_RELR           35
-#define DT_RELRGZ         36
-#define DT_RELRSZ         37
+#define DT_RELRSZ         35
+#define DT_RELR           36
+#define DT_RELRENT        37
 
 #define STB_LOCAL         0
 #define STB_GLOBAL        1

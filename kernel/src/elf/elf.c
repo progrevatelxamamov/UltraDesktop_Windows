@@ -867,18 +867,6 @@ static void apply_relr_table(struct elf_ctx *ctx, struct loaded_obj *obj)
      * после неё where сдвигается на слово. Нечётная - битовая маска:
      * бит i относится к слову where + i*8, затем where += 63 слова. */
     uint64_t where = 0;
-    /* ВРЕМЕННАЯ диагностика RELR */
-    {
-        uint64_t w0 = va_rd64(p, obj->relr_va);
-        uint64_t w1 = va_rd64(p, obj->relr_va + 8);
-        uint64_t w2 = va_rd64(p, obj->relr_va + 16);
-        klog_loginfo("[relr-diag] base=0x%llx relr_va=0x%llx relrsz=%llu w0=0x%llx w1=0x%llx w2=0x%llx\n\r",
-                     (unsigned long long)obj->base,
-                     (unsigned long long)obj->relr_va,
-                     (unsigned long long)obj->relrsz,
-                     (unsigned long long)w0, (unsigned long long)w1,
-                     (unsigned long long)w2);
-    }
     for (uint64_t i = 0; i < n; i++) {
         uint64_t w = va_rd64(p, obj->relr_va + i * 8);
         if ((w & 1) == 0) {
