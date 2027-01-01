@@ -1001,6 +1001,8 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
     }
     case SYS_unlinkat: {
         char rel[256];
+        if (a3 & ~0x200ull)
+            return -EINVAL;
         int r = read_user_path(p, a2, rel, sizeof(rel));
         if (r < 0)
             return r;
@@ -1042,7 +1044,7 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
     case SYS_renameat2: {
         char rel1[256], rel2[256];
         int r;
-        if (a5 & ~3ull)
+        if ((a5 & ~3ull) || ((a5 & 1) && (a5 & 2)))
             return -EINVAL;
         r = read_user_path(p, a2, rel1, sizeof(rel1));
         if (r < 0)
@@ -1062,8 +1064,23 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
                 return -EEXIST;
         }
         if (a5 & 2) { /* EXCHANGE */
-            char tmp[600];
-            snprintf(tmp, sizeof(tmp), "%s/.udrename_tmp_%llu", path2,
+            char tmp[600], parent[512];
+            struct vfs_stat st2;
+            char *slash;
+            if (vfs_stat(path2, &st2) != 0)
+                return -ENOENT;
+            /* tmp кладём в каталог path2 (а не внутрь файла path2) */
+            strncpy(parent, path2, sizeof(parent) - 1);
+            parent[sizeof(parent) - 1] = 0;
+            slash = strrchr(parent, '/');
+            if (slash == parent)
+                parent[1] = 0;
+            else if (slash)
+                *slash = 0;
+            else
+                parent[0] = 0;
+            snprintf(tmp, sizeof(tmp), "%s/.udrename_tmp_%llu",
+                     parent[0] == 0 || parent[1] == 0 ? "" : parent,
                      (unsigned long long)sched_get_time_ns());
             r = vfs_rename(path, tmp);
             if (r < 0)
@@ -1125,7 +1142,8 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
         int r = read_user_path(p, a2, rel, sizeof(rel));
         if (r < 0)
             return r;
-        r = resolve_at(p, a1, rel, a5 /* flags нет, но AT_EMPTY_PATH ок */, path, sizeof(path));
+        /* readlinkat не имеет флагов: пустой путь -> ENOENT, a5 не используется */
+        r = resolve_at(p, a1, rel, 0, path, sizeof(path));
         if (r < 0)
             return r;
         if (bufsiz > sizeof(kbuf))
