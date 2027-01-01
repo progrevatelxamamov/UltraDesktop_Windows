@@ -147,6 +147,8 @@ struct process {
     int exit_code;
     uint64_t cpu_ns;                   /* приблизительное CPU-время процесса (по тикам) */
     uint64_t child_cpu_ns;             /* CPU-время уже собранных детей (для RUSAGE_CHILDREN) */
+    uint64_t rlim_cur[16];             /* soft-лимиты ресурсов (индекс = RLIMIT_*) */
+    uint64_t rlim_max[16];             /* hard-лимиты */
     bool exited;
     bool destroyed;
     int thread_count;

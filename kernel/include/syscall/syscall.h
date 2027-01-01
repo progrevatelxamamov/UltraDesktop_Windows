@@ -222,6 +222,8 @@ struct syscall_regs {
 #define SYS_epoll_create1   291
 #define SYS_pipe2           293
 #define SYS_prlimit64       302
+#define SYS_getrlimit        97
+#define SYS_setrlimit       160
 #define SYS_getrandom       318
 #define SYS_memfd_create    319
 #define SYS_clone3          435
@@ -299,6 +301,9 @@ int64_t sys_sendmsg(struct process *p, uint64_t fd, uint64_t msg, uint64_t flags
 int64_t sys_recvmsg(struct process *p, uint64_t fd, uint64_t msg, uint64_t flags);
 int64_t sys_sendmmsg(struct process *p, uint64_t fd, uint64_t vec, uint64_t vlen, uint64_t flags);
 int64_t sys_recvmmsg(struct process *p, uint64_t fd, uint64_t vec, uint64_t vlen, uint64_t flags, uint64_t timeout);
+int64_t sys_pselect6(struct process *p, uint64_t nfds, uint64_t readfds,
+                     uint64_t writefds, uint64_t exceptfds, uint64_t ts_addr,
+                     uint64_t sigdesc);
 int64_t sys_socketpair(struct process *p, uint64_t domain, uint64_t type,
                        uint64_t protocol, uint64_t sv);
 int64_t sys_poll(struct process *p, uint64_t fds, uint64_t nfds,

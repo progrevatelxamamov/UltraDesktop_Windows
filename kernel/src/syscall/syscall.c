@@ -25,6 +25,33 @@ static int fill_rusage(struct process *p, uint64_t addr, uint64_t cpu_ns)
     return sys_copy_to_user(p, (void *)(uintptr_t)addr, ru, sizeof(ru)) ? -EFAULT : 0;
 }
 
+/* prlimit64/getrlimit/setrlimit: old_addr/new_addr - struct rlimit {cur,max}. */
+static int64_t rlimit_op(struct process *p, uint64_t pid, uint64_t res,
+                         uint64_t new_addr, uint64_t old_addr)
+{
+    if (pid != 0 && (int)pid != (int)p->pid)
+        return -ESRCH; /* чужие процессы не трогаем */
+    if (res >= 16)
+        return -EINVAL;
+    uint64_t old[2] = {p->rlim_cur[res], p->rlim_max[res]};
+    if (old_addr) {
+        if (sys_copy_to_user(p, (void *)(uintptr_t)old_addr, old, sizeof(old)) != 0)
+            return -EFAULT;
+    }
+    if (new_addr) {
+        uint64_t nw[2];
+        if (sys_copy_from_user(p, nw, (const void *)(uintptr_t)new_addr, sizeof(nw)) != 0)
+            return -EFAULT;
+        if (nw[0] > nw[1])
+            return -EINVAL; /* soft > hard */
+        if (nw[1] > p->rlim_max[res] && p->rlim_max[res] != ~0ULL)
+            return -EPERM; /* поднимать hard нельзя */
+        p->rlim_cur[res] = nw[0];
+        p->rlim_max[res] = nw[1];
+    }
+    return 0;
+}
+
 static void yield_cpu(void)
 {
     __asm__ volatile("sti");
@@ -1577,7 +1604,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = p ? sys_select(p, a1, a2, a3, a4, a5) : -EFAULT;
         break;
     case SYS_pselect6:
-        ret = p ? sys_select(p, a1, a2, a3, a4, a5) : -EFAULT;
+        ret = p ? sys_pselect6(p, a1, a2, a3, a4, a5, a6) : -EFAULT;
         break;
     case SYS_openat:
         ret = p ? sys_openat(p, a1, a2, a3, a4) : -EBADF;
@@ -1602,23 +1629,16 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_getrandom:
         ret = p ? sys_getrandom(p, a1, a2, a3) : -EFAULT;
         break;
-    case SYS_prlimit64: {
-        /* 자원: 0=CPU..9=STACK. Отдаём щедрые/осмысленные пределы. */
-        if (!p) {
-            ret = -ESRCH;
-            break;
-        }
-        uint64_t lim[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
-        if (a4 == 7) /* RLIMIT_STACK */
-            lim[0] = lim[1] = 8ull << 20;
-        ret = 0;
-        if (a3) {
-            int cr = sys_copy_to_user(p, (void *)(uintptr_t)a3, lim, 16);
-            if (cr != 0)
-                ret = cr;
-        }
+    case SYS_prlimit64:
+        /* prlimit64(pid, resource, new, old) */
+        ret = p ? rlimit_op(p, a1, a2, a3, a4) : -ESRCH;
         break;
-    }
+    case SYS_getrlimit:
+        ret = p ? rlimit_op(p, 0, a1, 0, a2) : -ESRCH;
+        break;
+    case SYS_setrlimit:
+        ret = p ? rlimit_op(p, 0, a1, a2, 0) : -ESRCH;
+        break;
     case SYS_set_tid_address:
         if (cur) {
             cur->clear_tid_addr = a1;
