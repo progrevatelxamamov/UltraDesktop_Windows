@@ -147,6 +147,11 @@ static uint64_t realtime_now_ns(void)
     return sched_get_time_ns();
 }
 
+uint64_t sys_realtime_ns(void)
+{
+    return realtime_now_ns();
+}
+
 /* ---------- read/write ядра по OFD (для sendfile/splice/...) ---------- */
 
 int64_t ofd_read_kernel(struct process *p, struct open_file_desc *ofd,
