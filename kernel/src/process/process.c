@@ -558,6 +558,8 @@ static void fds_free_all(struct process *p)
     }
     free(p->fds);
     p->fds = NULL;
+    free(p->fd_cloexec);
+    p->fd_cloexec = NULL;
 }
 
 struct process *process_create(struct process *parent)
@@ -566,13 +568,17 @@ struct process *process_create(struct process *parent)
     if (!p)
         return NULL;
     p->fds = (struct open_file_desc **)calloc(PROCESS_MAX_FDS, sizeof(void *));
-    if (!p->fds) {
+    p->fd_cloexec = (uint8_t *)calloc(PROCESS_MAX_FDS, 1);
+    if (!p->fds || !p->fd_cloexec) {
+        free(p->fds);
+        free(p->fd_cloexec);
         free(p);
         return NULL;
     }
     mm_fresh(p);
     if (!p->pml4) {
         free(p->fds);
+        free(p->fd_cloexec);
         free(p);
         return NULL;
     }
@@ -936,6 +942,7 @@ int process_fd_install(struct process *p, struct open_file_desc *ofd)
     for (int i = 0; i < PROCESS_MAX_FDS; i++) {
         if (!p->fds[i]) {
             p->fds[i] = ofd;
+            p->fd_cloexec[i] = (ofd->flags & OFD_CLOEXEC) ? 1 : 0;
             return i;
         }
     }
@@ -955,6 +962,7 @@ int process_fd_close(struct process *p, int fd)
     if (!ofd)
         return -EBADF;
     p->fds[fd] = NULL;
+    p->fd_cloexec[fd] = 0;
     process_ofd_release(ofd);
     return 0;
 }
@@ -970,6 +978,7 @@ int process_fd_dup(struct process *p, int oldfd)
         ofd->refcount--;
         return nfd;
     }
+    p->fd_cloexec[nfd] = 0; /* dup сбрасывает FD_CLOEXEC у нового fd */
     return nfd;
 }
 
@@ -986,6 +995,7 @@ int process_fd_dup2(struct process *p, int oldfd, int newfd)
         process_fd_close(p, newfd);
     ofd->refcount++;
     p->fds[newfd] = ofd;
+    p->fd_cloexec[newfd] = 0;
     return newfd;
 }
 
@@ -1132,6 +1142,7 @@ int process_fork(struct process *parent, struct interrupt_frame *frame,
             if (ofd) {
                 ofd->refcount++;
                 child->fds[i] = ofd;
+                child->fd_cloexec[i] = parent->fd_cloexec[i];
             }
         }
     }

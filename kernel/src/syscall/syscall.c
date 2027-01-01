@@ -666,7 +666,7 @@ static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
     if (p->fds) {
         for (int i = 0; i < PROCESS_MAX_FDS; i++) {
             struct open_file_desc *ofd = p->fds[i];
-            if (ofd && (ofd->flags & OFD_CLOEXEC))
+            if (ofd && p->fd_cloexec[i])
                 process_fd_close(p, i);
         }
     }
@@ -1111,10 +1111,9 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             ret = -EINVAL;
             break;
         }
-        struct open_file_desc *src = process_fd_get(p, d_old);
         int dr = process_fd_dup2(p, d_old, d_new);
-        if (dr >= 0 && (d_flags & O_CLOEXEC) && src)
-            src->flags |= OFD_CLOEXEC; /* как F_DUPFD_CLOEXEC: бит на OFD */
+        if (dr >= 0 && (d_flags & O_CLOEXEC))
+            p->fd_cloexec[d_new] = 1; /* FD_CLOEXEC только у нового fd */
         ret = dr;
         break;
     }
@@ -1263,12 +1262,9 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         uint64_t cmd = a2;
         if (cmd == 1) { /* F_GETFD */
-            ret = (ofd->flags & OFD_CLOEXEC) ? 1 : 0;
-        } else if (cmd == 2) { /* F_SETFD */
-            if (a3 & 1)
-                ofd->flags |= OFD_CLOEXEC;
-            else
-                ofd->flags &= ~OFD_CLOEXEC;
+            ret = p->fd_cloexec[(int)a1] ? 1 : 0;
+        } else if (cmd == 2) { /* F_SETFD: бит только у этого fd */
+            p->fd_cloexec[(int)a1] = (a3 & 1) ? 1 : 0;
             ret = 0;
         } else if (cmd == 3) { /* F_GETFL */
             ret = (int64_t)(ofd->flags & ~OFD_CLOEXEC);
@@ -1293,7 +1289,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                 nfd = nf;
             }
             if (nfd >= 0 && cmd == 1030)
-                ofd->flags |= OFD_CLOEXEC; /* dup разделяет OFD: бит общий */
+                p->fd_cloexec[nfd] = 1; /* FD_CLOEXEC только у нового fd */
             ret = nfd;
         } else if (cmd == 1033) { /* F_ADD_SEALS (memfd) */
             if (ofd->kind != OFD_KIND_MEMFD) {
