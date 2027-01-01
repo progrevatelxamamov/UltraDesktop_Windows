@@ -1,4 +1,5 @@
 #include <fs/vfs.h>
+#include <fs/vfs_virt.h>
 #include <fs/vfsdev.h>
 #include <errno.h>
 #include <string.h>
@@ -2019,7 +2020,10 @@ void vfs_init(void)
     vfs_register_fs(&vfs_fs_fat_type);
     vfs_register_fs(&vfs_fs_tmpfs_type);
     vfs_register_fs(&vfs_fs_ramfs_type);
+    /* /proc и /sys: общее дерево vfs_virt, содержимое строится при open */
     vfs_register_fs(&vfs_fs_proc_type);
+    vfs_register_fs(&vfs_fs_sysfs_type);
+    vfs_virt_init();
     if (disk_get_count() == 0)
         diskservice_init();
     vfs_lock();
@@ -2066,6 +2070,10 @@ void vfs_init(void)
             vfs_mkdir("/proc", 0555);
         if (vfs_mount("proc", "/proc", "proc", 0, NULL) == 0)
             kprintf(0, "[vfs] procfs mounted on /proc\n\r");
+        if (vfs_stat("/sys", &st) != 0)
+            vfs_mkdir("/sys", 0555);
+        if (vfs_mount("sysfs", "/sys", "sysfs", 0, NULL) == 0)
+            kprintf(0, "[vfs] sysfs mounted on /sys\n\r");
     }
     /* настоящий tmpfs для /dev/shm (shm_open по-прежнему идёт через
        реестр memfd в syscall.c, а обычные файлы - через tmpfs) */

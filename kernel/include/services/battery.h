@@ -10,4 +10,7 @@
  * Возвращает malloc-буфер (освободить через free) или NULL при нехватке памяти. */
 char *battery_snapshot(size_t *len_out);
 
+/* Регистрирует /sys/class/power_supply/{BAT0,AC} (вызывается из vfs_sysfs_register). */
+void battery_sysfs_register(void);
+
 #endif
