@@ -2109,6 +2109,165 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         /* Подсказки кэша не используются: проверяем только fd. */
         ret = (p && process_fd_get(p, (int)a1)) ? 0 : -EBADF;
         break;
+    case SYS_msync: {
+        /* MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4. Запись на диск не делается:
+           память mmap уже согласована, проверяем выравнивание, флаги и диапазон. */
+        if (!p || (a1 & 0xfffull) || (a3 & ~7ull) || ((a3 & 1) && (a3 & 4))) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = (a2 == 0 || sys_user_range_ok(p, a1, a2)) ? 0 : -ENOMEM;
+        break;
+    }
+    case SYS_syslog: {
+        /* SYSLOG_ACTION: 0 close, 1 open, 2-4 read, 5-8 управление консолью, 9-10 размеры.
+           Буфер журнала ядра пользователю не отдаётся: чтение возвращает 0 байт. */
+        int type = (int)a1;
+        if (type < 0 || type > 10) {
+            ret = -EINVAL;
+            break;
+        }
+        if (type >= 5 && type <= 8 && (!p || p->cred.euid != 0)) {
+            ret = -EPERM;
+            break;
+        }
+        if (type >= 2 && type <= 4) {
+            if (!a2 && (int64_t)a3 != 0) {
+                ret = -EFAULT;
+                break;
+            }
+            if ((int64_t)a3 < 0) {
+                ret = -EINVAL;
+                break;
+            }
+            ret = 0;
+            break;
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_sched_setparam: {
+        /* Приоритеты не ведутся: только SCHED_OTHER с priority 0, только себя. */
+        int32_t prio;
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if (!a2 || sys_copy_from_user(p, &prio, (const void *)(uintptr_t)a2, sizeof(prio)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = (prio == 0) ? 0 : -EINVAL;
+        break;
+    }
+    case SYS_sched_setscheduler: {
+        /* policy -1 = только получить. Политик реального времени нет (SCHED_FIFO/RR -> EPERM). */
+        int policy = (int)a2;
+        int32_t prio;
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if (policy == -1) {
+            ret = 0;
+            break;
+        }
+        if (!a3 || sys_copy_from_user(p, &prio, (const void *)(uintptr_t)a3, sizeof(prio)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        if (policy == 0) {
+            ret = (prio == 0) ? 0 : -EINVAL;
+        } else if (policy == 1 || policy == 2) {
+            ret = -EPERM;
+        } else {
+            ret = -EINVAL;
+        }
+        break;
+    }
+    case SYS_sched_getscheduler:
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid))
+            ret = -ESRCH;
+        else
+            ret = 0; /* SCHED_OTHER */
+        break;
+    case SYS_sched_rr_get_interval: {
+        /* Квант времени для SCHED_OTHER равен 0 (как в Linux). */
+        int64_t ts[2] = {0, 0};
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        ret = a2 && sys_copy_to_user(p, (void *)(uintptr_t)a2, ts, sizeof(ts)) ? -EFAULT : 0;
+        break;
+    }
+    case SYS_sched_setattr: {
+        /* struct sched_attr: size(4) policy(4) flags(8) nice(4) priority(4) ... */
+        uint32_t policy;
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if (!a2 || sys_copy_from_user(p, &policy, (const void *)(uintptr_t)a2 + 4, 4) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = (policy == 0) ? 0 : -EPERM;
+        break;
+    }
+    case SYS_sched_getattr: {
+        /* Пишем sched_attr версии 0 (48 Б) + поля версии 1 (56 Б), SCHED_OTHER. */
+        uint8_t attr[56];
+        uint32_t size = 56;
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if ((uint32_t)a3 < 48) {
+            ret = -EINVAL;
+            break;
+        }
+        memset(attr, 0, sizeof(attr));
+        memcpy(attr + 0, &size, 4);
+        uint64_t n = (uint64_t)(uint32_t)a3 < sizeof(attr) ? (uint64_t)(uint32_t)a3 : sizeof(attr);
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, attr, (size_t)n) ? -EFAULT : 0;
+        break;
+    }
+    case SYS_ioprio_get:
+        /* IOPRIO_WHO_PROCESS=1, PGRP=2, USER=3. Класс по умолчанию IOPRIO_CLASS_NONE = 0. */
+        if ((int)a1 < 1 || (int)a1 > 3)
+            ret = -EINVAL;
+        else if (!p || ((int)a1 == 1 && (uint32_t)a2 != 0 && (uint32_t)a2 != (uint32_t)p->pid))
+            ret = -ESRCH;
+        else
+            ret = 0;
+        break;
+    case SYS_ioprio_set: {
+        /* Класс: 0 NONE, 1 RT (только root), 2 BE, 3 IDLE. Значение не ведётся. */
+        int cls = (int)((uint32_t)a3 >> 13);
+        if ((int)a1 < 1 || (int)a1 > 3) {
+            ret = -EINVAL;
+            break;
+        }
+        if (!p || ((int)a1 == 1 && (uint32_t)a2 != 0 && (uint32_t)a2 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if (cls < 0 || cls > 3) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = (cls == 1 && p->cred.euid != 0) ? -EPERM : 0;
+        break;
+    }
+    case SYS_restart_syscall:
+        ret = -EINTR;
+        break;
+    case SYS_swapon:
+    case SYS_swapoff:
+        /* Подкачки нет: не root -> EPERM, root -> EINVAL (раздел не найден). */
+        ret = (!p || p->cred.euid != 0) ? -EPERM : -EINVAL;
+        break;
     case SYS_utime:
     case SYS_utimes:
         ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;
