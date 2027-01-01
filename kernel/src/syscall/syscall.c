@@ -1727,6 +1727,92 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = sys_at_common(p, SYS_faccessat, a1, a2, a3, a4 & ~0x200ULL, a5, a6);
         break;
     }
+    case SYS_utime:
+    case SYS_utimes:
+        ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;
+        break;
+    case SYS_clock_getres: {
+        /* struct timespec {0, 1}: разрешение 1 нс. Поддержанные clockid: 0..7. */
+        int64_t ts[2] = {0, 1};
+        if ((int)a1 < 0 || (int)a1 > 7) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = 0;
+        if (a2 && sys_copy_to_user(p, (void *)(uintptr_t)a2, ts, sizeof(ts)) != 0)
+            ret = -EFAULT;
+        break;
+    }
+    case SYS_getgroups:
+        /* Дополнительные группы не ведутся: список пуст. */
+        ret = (int64_t)a1 < 0 ? -EINVAL : 0;
+        break;
+    case SYS_setgroups:
+        if (!p || p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        ret = (a1 > 65536) ? -EINVAL : 0;
+        break;
+    case SYS_setreuid:
+    case SYS_setregid: {
+        /* -1 = не менять. Без root новые значения должны совпадать с real/effective. */
+        int is_uid = (nr == SYS_setreuid);
+        int32_t rv = (int32_t)a1;
+        int32_t ev = (int32_t)a2;
+        uint32_t r_old, e_old;
+        if (!p) {
+            ret = -EPERM;
+            break;
+        }
+        r_old = is_uid ? (uint32_t)p->cred.uid : (uint32_t)p->cred.gid;
+        e_old = is_uid ? (uint32_t)p->cred.euid : (uint32_t)p->cred.egid;
+        if (p->cred.euid != 0) {
+            if ((rv != -1 && (uint32_t)rv != r_old && (uint32_t)rv != e_old) ||
+                (ev != -1 && (uint32_t)ev != r_old && (uint32_t)ev != e_old)) {
+                ret = -EPERM;
+                break;
+            }
+        }
+        if (rv != -1) {
+            if (is_uid) p->cred.uid = (vfs_uid_t)rv;
+            else        p->cred.gid = (vfs_gid_t)rv;
+        }
+        if (ev != -1) {
+            if (is_uid) p->cred.euid = (vfs_uid_t)ev;
+            else        p->cred.egid = (vfs_gid_t)ev;
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_getpriority:
+    case SYS_setpriority: {
+        /* PRIO_PROCESS=0, PRIO_PGRP=1, PRIO_USER=2. nice не хранится: всегда 0 (возврат 20). */
+        int which = (int)a1;
+        uint32_t who = (uint32_t)a2;
+        if (!p) {
+            ret = -ESRCH;
+            break;
+        }
+        if (which < 0 || which > 2) {
+            ret = -EINVAL;
+            break;
+        }
+        if (which == 0 && who != 0 && who != (uint32_t)p->pid) {
+            ret = -ESRCH;
+            break;
+        }
+        if (nr == SYS_getpriority) {
+            ret = 20;
+            break;
+        }
+        if ((int32_t)a3 < 0 && p->cred.euid != 0) {
+            ret = -EACCES;
+            break;
+        }
+        ret = 0;
+        break;
+    }
     case SYS_socket:
         ret = p ? sys_socket(p, a1, a2, a3) : -EBADF;
         break;

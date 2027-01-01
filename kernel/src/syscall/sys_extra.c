@@ -1182,6 +1182,31 @@ int64_t sys_at_common(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2,
         }
         return vfs_chown(path, uid, gid);
     }
+    case SYS_utime:
+    case SYS_utimes: {
+        /* utime(path, struct utimbuf{atime,mtime}|NULL), utimes(path, timeval[2]|NULL) */
+        char rel[256];
+        int64_t v[4];
+        int r = read_user_path(p, a1, rel, sizeof(rel));
+        if (r < 0)
+            return r;
+        r = resolve_at(p, AT_FDCWD_L, rel, 0, path, sizeof(path));
+        if (r < 0)
+            return r;
+        if (!a2) {
+            int64_t now = realtime_now_sec();
+            return vfs_utimes(path, now, now);
+        }
+        if (nr == SYS_utime) {
+            if (sys_copy_from_user(p, v, (const void *)(uintptr_t)a2, 16) != 0)
+                return -EFAULT;
+            return vfs_utimes(path, v[0], v[1]);
+        }
+        /* timeval: {sec, usec} для atime и mtime; usec отбрасываем (точность vfs - секунды) */
+        if (sys_copy_from_user(p, v, (const void *)(uintptr_t)a2, 32) != 0)
+            return -EFAULT;
+        return vfs_utimes(path, v[0], v[2]);
+    }
     case SYS_utimensat: {
         char rel[256];
         int64_t times[4];
