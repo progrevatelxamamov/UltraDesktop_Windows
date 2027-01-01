@@ -227,6 +227,10 @@ struct syscall_regs {
 #define SYS_clock_getres    229
 #define SYS_time            201
 #define SYS_settimeofday    164
+#define SYS_getdents        78
+#define SYS_capget          125
+#define SYS_capset          126
+#define SYS_sched_getparam  143
 #define SYS_geteuid         107
 #define SYS_getegid         108
 #define SYS_sync            162

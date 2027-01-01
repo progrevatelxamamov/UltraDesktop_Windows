@@ -757,6 +757,7 @@ struct getdents_ctx {
     uint64_t buf_addr;
     uint64_t cap;
     uint64_t written;
+    int legacy; /* 1 = struct linux_dirent (getdents), 0 = dirent64 */
 };
 
 static int getdents_cb(void *ctxp, const char *name, unsigned int name_len,
@@ -764,7 +765,9 @@ static int getdents_cb(void *ctxp, const char *name, unsigned int name_len,
 {
     struct getdents_ctx *ctx = (struct getdents_ctx *)ctxp;
     (void)pos;
-    uint64_t reclen = (19 + name_len + 1 + 7) & ~7ULL;
+    /* linux_dirent: d_ino(8) d_off(8) d_reclen(2) name... NUL, d_type в последнем байте записи */
+    uint64_t reclen = ctx->legacy ? ((18 + name_len + 2 + 7) & ~7ULL)
+                                  : ((19 + name_len + 1 + 7) & ~7ULL);
     if (ctx->written + reclen > ctx->cap)
         return 1;
     uint64_t at = ctx->buf_addr + ctx->written;
@@ -784,8 +787,16 @@ static int getdents_cb(void *ctxp, const char *name, unsigned int name_len,
     if (!tmp)
         return 1;
     memset(tmp, 0, reclen);
-    memcpy(tmp, &hdr, 19);
-    memcpy(tmp + 19, name, name_len);
+    if (ctx->legacy) {
+        memcpy(tmp, &hdr.d_ino, 8);
+        memcpy(tmp + 8, &hdr.d_off, 8);
+        memcpy(tmp + 16, &hdr.d_reclen, 2);
+        memcpy(tmp + 18, name, name_len);
+        tmp[reclen - 1] = (char)hdr.d_type;
+    } else {
+        memcpy(tmp, &hdr, 19);
+        memcpy(tmp + 19, name, name_len);
+    }
     int r = sys_copy_to_user(ctx->p, (void *)(uintptr_t)at, tmp, reclen);
     free(tmp);
     if (r != 0)
@@ -795,7 +806,7 @@ static int getdents_cb(void *ctxp, const char *name, unsigned int name_len,
 }
 
 static int sys_getdents64(struct process *p, struct open_file_desc *ofd,
-                          uint64_t buf_addr, uint64_t count)
+                          uint64_t buf_addr, uint64_t count, int legacy)
 {
     if (ofd->kind != OFD_KIND_VFS)
         return -ENOTDIR;
@@ -806,6 +817,7 @@ static int sys_getdents64(struct process *p, struct open_file_desc *ofd,
     ctx.buf_addr = buf_addr;
     ctx.cap = count;
     ctx.written = 0;
+    ctx.legacy = legacy;
     int r = vfs_iterate(ofd->vfd, &ctx, getdents_cb);
     if (r < 0 && ctx.written == 0)
         return r;
@@ -1570,7 +1582,12 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     }
     case SYS_getdents64: {
         struct open_file_desc *ofd = process_fd_get(p, (int)a1);
-        ret = ofd ? sys_getdents64(p, ofd, a2, a3) : -EBADF;
+        ret = ofd ? sys_getdents64(p, ofd, a2, a3, 0) : -EBADF;
+        break;
+    }
+    case SYS_getdents: {
+        struct open_file_desc *ofd = p ? process_fd_get(p, (int)a1) : NULL;
+        ret = ofd ? sys_getdents64(p, ofd, a2, a3, 1) : -EBADF;
         break;
     }
     case SYS_pipe:
@@ -1757,6 +1774,72 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         time_set_realtime_epoch(tv[0]);
         ret = 0;
+        break;
+    }
+    case SYS_sched_getparam: {
+        /* Приоритеты реального времени не ведутся: sched_priority = 0 (SCHED_OTHER). */
+        int32_t prio = 0;
+        if (!p || ((uint32_t)a1 != 0 && (uint32_t)a1 != (uint32_t)p->pid)) {
+            ret = -ESRCH;
+            break;
+        }
+        if (!a2) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &prio, sizeof(prio)) ? -EFAULT : 0;
+        break;
+    }
+    case SYS_capget: {
+        /* capget/capset версии 3 (2 x 32-бит структуры данных). Поддерживаем только себя. */
+        uint32_t hdr[2];
+        uint32_t data[6];
+        if (!p) {
+            ret = -ESRCH;
+            break;
+        }
+        if (sys_copy_from_user(p, hdr, (const void *)(uintptr_t)a1, sizeof(hdr)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        if (hdr[0] != 0x20080522u) { /* _LINUX_CAPABILITY_VERSION_3: сообщаем версию и EINVAL */
+            hdr[0] = 0x20080522u;
+            ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, hdr, sizeof(hdr)) ? -EFAULT : -EINVAL;
+            break;
+        }
+        if ((int32_t)hdr[1] != 0 && (int32_t)hdr[1] != (int32_t)p->pid) {
+            ret = -ESRCH;
+            break;
+        }
+        memset(data, 0, sizeof(data));
+        if (p->cred.euid == 0)
+            for (int i = 0; i < 6; i++)
+                data[i] = 0xffffffffu;
+        ret = 0;
+        if (a2 && sys_copy_to_user(p, (void *)(uintptr_t)a2, data, sizeof(data)) != 0)
+            ret = -EFAULT;
+        break;
+    }
+    case SYS_capset: {
+        /* Наборы capability не ведутся: менять их может только root, и это no-op. */
+        uint32_t hdr[2];
+        if (!p) {
+            ret = -EPERM;
+            break;
+        }
+        if (sys_copy_from_user(p, hdr, (const void *)(uintptr_t)a1, sizeof(hdr)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        if (hdr[0] != 0x20080522u) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((int32_t)hdr[1] != 0 && (int32_t)hdr[1] != (int32_t)p->pid) {
+            ret = -ESRCH;
+            break;
+        }
+        ret = (p->cred.euid != 0) ? -EPERM : 0;
         break;
     }
     case SYS_utime:
