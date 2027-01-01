@@ -32,7 +32,9 @@ static inline uint8_t bcd_to_bin(uint8_t val) {
     return ((val >> 4) * 10) + (val & 0x0F);
 }
 
-bool rtc_init(void) {
+/* Читает часы CMOS и переводит в календарное время (UTC). Не трогает
+ * globaltimeservice: пригодно и для /sys (чтение каждый раз). */
+bool rtc_read_tm(time_tm_t *out) {
     uint64_t flags = kp_irq_save_disable();
 
     /* 1. Ждём завершения обновления RTC */
@@ -106,22 +108,27 @@ bool rtc_init(void) {
         full_year = (year < 70) ? (2000 + year) : (1900 + year);
     }
 
-    /* 6. Формируем календарную структуру и вычисляем POSIX Epoch */
+    out->year  = full_year;
+    out->month = month;
+    out->day   = day;
+    out->hour  = hour;
+    out->min   = min;
+    out->sec   = sec;
+    out->wday  = 0;
+    return true;
+}
+
+bool rtc_init(void) {
     time_tm_t tm;
-    tm.year  = full_year;
-    tm.month = month;
-    tm.day   = day;
-    tm.hour  = hour;
-    tm.min   = min;
-    tm.sec   = sec;
+    if (!rtc_read_tm(&tm))
+        return false;
 
     int64_t epoch_sec = time_tm_to_epoch(&tm);
 
-    /* 7. Регистрация времени в globaltimeservice */
+    /* Регистрация времени в globaltimeservice */
     time_set_realtime_epoch(epoch_sec);
 
     kprintf(0, "[rtc] Hardware Clock read: %04d-%02d-%02d %02d:%02d:%02d (Epoch: %lld)\n\r",
             tm.year, tm.month, tm.day, tm.hour, tm.min, tm.sec, (long long)epoch_sec);
-
     return true;
 }

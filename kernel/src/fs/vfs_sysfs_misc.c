@@ -5,11 +5,11 @@
  *   class/rtc/rtc0/       часы реального времени
  *       name, date (ГГГГ-ММ-ДД), time (ЧЧ:ММ:СС, UTC), since_epoch (секунды)
  *
- * Значения rtc0 берутся из системного времени, которое инициализируется
- * из RTC при старте; это не прямое чтение CMOS на каждый запрос. */
+ * rtc0 читает порты CMOS при каждом обращении (rtc_read_tm), а не кэш. */
 
 #include <fs/vfs_virt.h>
 #include <limine.h>
+#include <drv/drivers/rtc.h>
 #include <services/globaltimeservice.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -25,16 +25,16 @@ static void gen_fb_name(struct vfs_virt_out *o, void *ctx)
 
 static void gen_fb_bpp(struct vfs_virt_out *o, void *ctx)
 {
-    (void)ctx;
     struct limine_framebuffer *fb = boot_framebuffer();
+    (void)ctx;
     if (fb)
         vfs_virt_printf(o, "%u\n", (unsigned)fb->bpp);
 }
 
 static void gen_fb_vsize(struct vfs_virt_out *o, void *ctx)
 {
-    (void)ctx;
     struct limine_framebuffer *fb = boot_framebuffer();
+    (void)ctx;
     if (fb)
         vfs_virt_printf(o, "%llu,%llu\n", (unsigned long long)fb->width,
                         (unsigned long long)fb->height);
@@ -42,8 +42,8 @@ static void gen_fb_vsize(struct vfs_virt_out *o, void *ctx)
 
 static void gen_fb_stride(struct vfs_virt_out *o, void *ctx)
 {
-    (void)ctx;
     struct limine_framebuffer *fb = boot_framebuffer();
+    (void)ctx;
     if (fb)
         vfs_virt_printf(o, "%llu\n", (unsigned long long)fb->pitch);
 }
@@ -75,22 +75,24 @@ static void gen_rtc_date(struct vfs_virt_out *o, void *ctx)
 {
     time_tm_t tm;
     (void)ctx;
-    time_epoch_to_tm(time_get_realtime_epoch_sec(), 0, &tm);
-    vfs_virt_printf(o, "%04d-%02d-%02d\n", (int)tm.year, (int)tm.month, (int)tm.day);
+    if (rtc_read_tm(&tm))
+        vfs_virt_printf(o, "%04d-%02d-%02d\n", (int)tm.year, (int)tm.month, (int)tm.day);
 }
 
 static void gen_rtc_time(struct vfs_virt_out *o, void *ctx)
 {
     time_tm_t tm;
     (void)ctx;
-    time_epoch_to_tm(time_get_realtime_epoch_sec(), 0, &tm);
-    vfs_virt_printf(o, "%02d:%02d:%02d\n", (int)tm.hour, (int)tm.min, (int)tm.sec);
+    if (rtc_read_tm(&tm))
+        vfs_virt_printf(o, "%02d:%02d:%02d\n", (int)tm.hour, (int)tm.min, (int)tm.sec);
 }
 
 static void gen_rtc_since(struct vfs_virt_out *o, void *ctx)
 {
+    time_tm_t tm;
     (void)ctx;
-    vfs_virt_printf(o, "%lld\n", (long long)time_get_realtime_epoch_sec());
+    if (rtc_read_tm(&tm))
+        vfs_virt_printf(o, "%lld\n", (long long)time_tm_to_epoch(&tm));
 }
 
 static void rtc_list(struct vfs_virt_lister *l, void *ctx)

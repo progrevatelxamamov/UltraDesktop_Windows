@@ -126,6 +126,7 @@ typedef struct {
 /* Дескриптор устройства ввода */
 typedef struct inout_device {
     char name[32]; /* kbd0, mouse0, js0 ... */
+    char model[48]; /* Модель для /sys (например "Standard PS/2 Keyboard") */
     inout_dev_type_t type;
     uint32_t id;
     void* priv; /* Контекст драйвера (PS/2, USB HID, etc.) */
