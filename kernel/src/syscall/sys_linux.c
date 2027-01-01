@@ -1143,6 +1143,15 @@ static short fd_poll_raw(struct process *p, int fd, short want, bool *bad)
         }
         return rev;
     }
+    case OFD_KIND_MQ: {
+        int m = mq_poll_mask(ofd);
+        short rv = 0;
+        if (m & 1)
+            rv |= LPOLLIN;
+        if (m & 2)
+            rv |= LPOLLOUT;
+        return rv;
+    }
     case OFD_KIND_TIMERFD:
         return timerfd_poll_ofd(ofd);
     case OFD_KIND_EVENTFD:
