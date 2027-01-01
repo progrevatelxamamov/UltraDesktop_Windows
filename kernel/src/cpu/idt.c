@@ -92,7 +92,10 @@ void exception_handler(struct interrupt_frame *f) {
                          (unsigned long long)cr2,
                          (unsigned long long)f->error_code);
             process_exit(cur->process, 139);
-            sched_terminate_current();
+            /* Не возвращаемся в разбор исключения: поток мёртв, переключение
+               сделает заглушка прерывания по g_switch_rsp. */
+            sched_terminate_from_irq();
+            return;
         }
     }
 

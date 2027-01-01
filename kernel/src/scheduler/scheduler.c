@@ -522,6 +522,29 @@ uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rs
     return t->tid;
 }
 
+/* Завершение текущего потока из обработчика исключения (idt.c).
+   В отличие от sched_terminate_current не уходит в hlt-петлю с IF=0:
+   выбирает готовый поток, ставит g_switch_rsp и возвращается, а заглушка
+   idttable.asm переключит стек. Если готовых нет - ждём тиков с IF=1:
+   sched_tick видит DEAD, будит родителя и переключается сам. */
+void sched_terminate_from_irq(void) {
+    thread_t *cur = g_current_thread;
+    if (cur)
+        cur->state = THREAD_STATE_DEAD;
+    for (;;) {
+        thread_t *next = ready_pop();
+        if (next && next != cur) {
+            next->state = THREAD_STATE_RUNNING;
+            next->time_slice = DEFAULT_TIME_SLICE;
+            g_current_thread = next;
+            g_switch_rsp = next->saved_rsp;
+            sched_apply_thread_context(next);
+            return;
+        }
+        __asm__ volatile("sti\n\thlt\n\tcli" ::: "memory");
+    }
+}
+
 void sched_terminate_current(void) {
     thread_t *cur = g_current_thread;
     if (cur)
