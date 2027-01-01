@@ -192,7 +192,9 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 
 # Default disk image: ESP (FAT) + root ext4. bootimage/ is copied onto the
 # ESP root and carries the Limine modules from limine.conf (bootlogo.bmp,
-# Drivers/serial.ko). osdata/ goes to the root ext4 partition (GPT 3) and
+# Drivers/serial.ko); osdata/firmware/nvidia is also copied to the ESP as
+# the NVIDIA limine modules (boot():/firmware/nvidia/...). osdata/ goes to
+# the root ext4 partition (GPT 3) and
 # carries the runtime payload (NVIDIA GSP firmware, userland, ...) loaded
 # at runtime through VFS; neither is built into the kernel.
 $(IMAGE_NAME).img: limine-binary/limine kernel
@@ -201,12 +203,15 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -a 1 -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -n 2:$(BIOSBOOT_PART_START):$(BIOSBOOT_PART_END) -t 2:ef02 -n 3:$(ROOT_PART_START):$(ROOT_PART_END) -t 3:8300 -c 3:ultraroot
 	./limine-binary/limine bios-install $(IMAGE_NAME).img
 	mformat -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) -T $(IMG_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
-	mmd -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+	mmd -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/firmware
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) kernel/bin/kernel ::/boot
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine.conf limine-binary/limine-bios.sys ::/boot/limine
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) bootimage/* ::/; fi
+	# Прошивки NVIDIA нужны ESP: limine грузит модули boot():/firmware/nvidia/...
+	# до ядра. На корень ext4 (osdata/) их не кладём, иначе limine их не найдёт.
+	mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/firmware/nvidia ::/firmware/
 	PATH=$$PATH:/usr/sbin:/sbin command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 не найден: нужен e2fsprogs"; exit 1; }
 	STG=$$(mktemp -d); trap "rm -rf $$STG $(IMAGE_NAME).root.ext4" EXIT; \
 	cp -a osdata/. $$STG/ && \
