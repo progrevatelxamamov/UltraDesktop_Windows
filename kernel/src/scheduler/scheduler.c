@@ -41,7 +41,9 @@ static void sched_apply_thread_context(thread_t *t)
         write_cr3(cr3);
     wrmsr(MSR_FS_BASE, t->fs_base);
     if (t->process)
-        wrmsr(MSR_GS_BASE, t->gs_base);
+        /* В ядре активен GS ядра; пользовательский GS хранится в KERNEL_GS_BASE
+           и переключается swapgs при входе/выходе (syscall и прерывания). */
+        wrmsr(MSR_KERNEL_GS_BASE, t->gs_base);
 }
 
 static thread_t *g_ready_head = NULL;

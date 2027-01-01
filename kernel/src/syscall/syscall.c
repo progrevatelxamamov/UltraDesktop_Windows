@@ -711,6 +711,9 @@ static int64_t sys_execve_abs(struct process *p, thread_t *cur, const char *apat
     }
     cur->fs_base = fs_base;
     wrmsr(MSR_FS_BASE, fs_base);
+    /* exec сбрасывает GS в 0 (как в Linux). */
+    cur->gs_base = 0;
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
     if (p->pml4_phys)
         write_cr3(p->pml4_phys);
     regs->user_rip = entry;
@@ -1693,10 +1696,9 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             wrmsr(MSR_FS_BASE, a2);
             ret = 0;
         } else if (a1 == ARCH_SET_GS) {
+            /* В системном вызове активен GS ядра, пользовательский - в KERNEL_GS_BASE */
             cur->gs_base = a2;
-            __asm__ volatile("swapgs");
-            wrmsr(MSR_GS_BASE, a2);
-            __asm__ volatile("swapgs");
+            wrmsr(MSR_KERNEL_GS_BASE, a2);
             ret = 0;
         } else if (a1 == ARCH_GET_FS) {
             ret = sys_copy_to_user(p, (void *)(uintptr_t)a2, &cur->fs_base, 8);

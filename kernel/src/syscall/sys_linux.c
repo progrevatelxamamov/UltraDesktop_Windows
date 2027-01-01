@@ -2140,6 +2140,8 @@ static int64_t clone_common(struct process *p, struct syscall_regs *regs,
         if (!tid)
             return -ENOMEM;
         thread_t *ct = sched_get_by_tid(tid);
+        if (ct && cur)
+            ct->gs_base = cur->gs_base; /* поток наследует GS */
         if (ct && ct->frame)
             fill_frame_from_regs(regs, ct->frame, rsp);
         if ((flags & CLONE_CHILD_SETTID_L) && ctid) {

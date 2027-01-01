@@ -1272,6 +1272,12 @@ int process_fork(struct process *parent, struct interrupt_frame *frame,
     thread_t *pt = sched_get_current();
     uint64_t fsb = pt ? pt->fs_base : 0;
     uint64_t tid = sched_spawn_user(child, frame->rip, frame->rsp, fsb);
+    if (tid && pt) {
+        /* fork наследует GS, как и FS. */
+        thread_t *gt = sched_get_by_tid(tid);
+        if (gt)
+            gt->gs_base = pt->gs_base;
+    }
     if (!tid) {
         destroy_contents(child);
         process_free_shell(child);
