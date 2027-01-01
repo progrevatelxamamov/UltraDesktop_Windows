@@ -17,6 +17,12 @@ isr_stub_%+%1:
 %endmacro
 
 isr_common_stub:
+    ; Прерывание из пользовательского режима (CS в кадре, RPL=3): включить GS ядра.
+    ; В кадре: [rsp]=вектор, [rsp+8]=код ошибки, [rsp+16]=RIP, [rsp+24]=CS.
+    test byte [rsp + 24], 3
+    jz  .entry_noswap
+    swapgs
+.entry_noswap:
     push rax
     push rbx
     push rcx
@@ -61,6 +67,12 @@ isr_common_stub:
     pop rbx
     pop rax
 
+    ; Возврат в пользовательский режим: вернуть пользовательский GS.
+    ; Проверяем CS уже того кадра, в который возвращаемся (после mov rsp, rax).
+    test byte [rsp + 24], 3
+    jz  .exit_noswap
+    swapgs
+.exit_noswap:
     add rsp, 16
     iretq
 

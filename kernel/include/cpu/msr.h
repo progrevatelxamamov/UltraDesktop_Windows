@@ -9,6 +9,7 @@
 #define MSR_FMASK    0xC0000084u
 #define MSR_FS_BASE  0xC0000100u
 #define MSR_GS_BASE  0xC0000101u
+#define MSR_KERNEL_GS_BASE 0xC0000102u
 
 #define EFER_SCE     (1ULL << 0)
 
