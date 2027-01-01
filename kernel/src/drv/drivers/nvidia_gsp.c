@@ -1158,12 +1158,11 @@ static const char *nv_run_booter(const struct nvidia_falcon *gsp,
     nv_log_line(log, "сброс GSP");
     if (!nvidia_falcon_reset(gsp))
         return "GSP не вышел из сброса";
-    nv_log_line(log, "запуск GSP: адрес описания libos в почтовых ящиках");
+    /* Как в nouveau (tu102_gsp_oneinit/init): хост не запускает GSP сам.
+       Адрес libos кладется в почтовые ящики GSP, а запуск делает booter. */
+    nv_log_line(log, "GSP: адрес описания libos в почтовых ящиках");
     nvidia_falcon_mailboxes(gsp, (uint32_t)nv_g.libos.phys,
                             (uint32_t)(nv_g.libos.phys >> 32));
-    nvidia_falcon_start(gsp);
-    if (!nvidia_falcon_wait_halt(gsp, NV_HALT_MS))
-        return "GSP не остановился";
     nv_log_line(log, "сброс SEC2");
     if (!nvidia_falcon_reset(sec2))
         return "SEC2 не вышел из сброса";
