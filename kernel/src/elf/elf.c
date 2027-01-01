@@ -236,29 +236,6 @@ static uint64_t obj_phdr_va(struct loaded_obj *obj)
     return obj->base + off;
 }
 
-/* ВРЕМЕННАЯ диагностика: сравнить байты в точке входа с файлом. */
-static void elf_diag_entry(struct elf_ctx *ctx, struct loaded_obj *obj,
-                           const char *tag)
-{
-    uint8_t mem[8] = {0}, file[8] = {0};
-    uint64_t off = 0;
-    int r = va_read(ctx->p, obj->entry, mem, 8);
-    bool ok = va_to_fileoff(obj, obj->entry, &off);
-    int fd = vfs_open(obj->path, O_RDONLY, 0);
-    int fr = -1;
-    if (fd >= 0 && ok)
-        fr = file_read_at(fd, off, file, 8);
-    if (fd >= 0)
-        vfs_close(fd);
-    uint64_t mem64 = 0, file64 = 0;
-    memcpy(&mem64, mem, 8);
-    memcpy(&file64, file, 8);
-    klog_loginfo("[elf-diag] %s %s entry=0x%llx r=%d ok=%d fr=%d off=0x%llx mem=0x%llx file=0x%llx\n\r",
-                 tag, obj->path, (unsigned long long)obj->entry, r, (int)ok,
-                 fr, (unsigned long long)off,
-                 (unsigned long long)mem64, (unsigned long long)file64);
-}
-
 static int load_one(struct elf_ctx *ctx, const char *path, bool is_exe,
                     struct loaded_obj **out)
 {
@@ -886,21 +863,25 @@ static void apply_relr_table(struct elf_ctx *ctx, struct loaded_obj *obj)
         return;
     struct process *p = ctx->p;
     uint64_t n = obj->relrsz / 8;
-    uint64_t addr = 0;
+    /* where - текущий адрес (абсолютный). Чётная запись - адрес слота,
+     * после неё where сдвигается на слово. Нечётная - битовая маска:
+     * бит i относится к слову where + i*8, затем where += 63 слова. */
+    uint64_t where = 0;
     for (uint64_t i = 0; i < n; i++) {
         uint64_t w = va_rd64(p, obj->relr_va + i * 8);
         if ((w & 1) == 0) {
-            addr = obj->base + w;
-            va_wr64(p, addr, va_rd64(p, addr) + obj->base);
+            where = obj->base + w;
+            va_wr64(p, where, va_rd64(p, where) + obj->base);
+            where += 8;
         } else {
-            uint64_t mask = w >> 1;
-            while (mask) {
-                if (mask & 1) {
-                    addr += 8;
-                    va_wr64(p, addr, va_rd64(p, addr) + obj->base);
+            uint64_t bits = w >> 1;
+            for (uint64_t k = 0; bits; bits >>= 1, k++) {
+                if (bits & 1) {
+                    uint64_t slot = where + k * 8;
+                    va_wr64(p, slot, va_rd64(p, slot) + obj->base);
                 }
-                mask >>= 1;
             }
+            where += 63 * 8;
         }
     }
 }
@@ -1121,7 +1102,6 @@ int elf_load_image(struct process *p, const char *path, char *const argv[],
         if (ir == 0 && interp) {
             ctx.interp = interp;
             entry = interp->entry;
-            elf_diag_entry(&ctx, interp, "after-load");
             resolve_needed(&ctx, interp);
         } else {
             klog_loginfo("[elf] interpreter %s unavailable (%d), starting at exe entry\n\r",
@@ -1136,8 +1116,6 @@ int elf_load_image(struct process *p, const char *path, char *const argv[],
         apply_relocations(&ctx, ctx.objs[i]);
     for (int i = 0; i < ctx.nobjs; i++)
         mprotect_segments(&ctx, ctx.objs[i]);
-    if (ctx.interp)
-        elf_diag_entry(&ctx, ctx.interp, "before-stack");
     uint64_t rsp = 0;
     r = build_stack(&ctx, exe, path, argv, envp, &rsp);
     if (r != 0)
