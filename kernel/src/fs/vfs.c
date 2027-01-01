@@ -1823,8 +1823,16 @@ static void automount_disk(disk_t *disk)
             struct vfs_mount *rmnt = NULL;
             if (hint) {
                 r = vfs_mount_impl(src, tgt, hint, 0, NULL, &rmnt);
-                if (r != 0 && is_root)
-                    kprintf(0, "[vfs] корень %s (%s): ошибка %d\n\r", src, hint, r);
+                if (r != 0 && is_root) {
+                    /* Монтирование на запись пишет суперблок (ext4 rw); если
+                     * запись на носитель падает (EIO), корень всё равно нужен
+                     * для чтения: пробуем только чтение. */
+                    kprintf(0, "[vfs] корень %s (%s): ошибка %d, пробую только чтение\n\r",
+                            src, hint, r);
+                    r = vfs_mount_impl(src, tgt, hint, VFS_RDONLY, NULL, &rmnt);
+                    if (r == 0)
+                        kprintf(0, "[vfs] корень %s смонтирован только для чтения\n\r", src);
+                }
             }
             if (r != 0)
                 r = vfs_mount_impl(src, tgt, NULL, 0, NULL, &rmnt);
