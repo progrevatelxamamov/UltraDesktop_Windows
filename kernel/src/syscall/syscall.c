@@ -1586,6 +1586,54 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, uts, sizeof(uts));
         break;
     }
+    case SYS_getppid:
+        ret = p ? (int64_t)p->ppid : 0;
+        break;
+    case SYS_times: {
+        /* struct tms: 4 x clock_t (USER_HZ = 100). Возвращает тики от старта. */
+        int64_t tms[4];
+        uint64_t now = sched_get_time_ns();
+        tms[0] = (int64_t)((p ? p->cpu_ns : 0) / 10000000ULL);
+        tms[1] = 0;
+        tms[2] = (int64_t)((p ? p->child_cpu_ns : 0) / 10000000ULL);
+        tms[3] = 0;
+        ret = (int64_t)(now / 10000000ULL);
+        if (a1 && sys_copy_to_user(p, (void *)(uintptr_t)a1, tms, sizeof(tms)) != 0)
+            ret = -EFAULT;
+        break;
+    }
+    case SYS_getrusage: {
+        /* RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1 */
+        int who = (int)a1;
+        if (!p) {
+            ret = -EINVAL;
+            break;
+        }
+        if (who == 0 || who == 1)
+            ret = fill_rusage(p, a2, p->cpu_ns);
+        else if (who == -1)
+            ret = fill_rusage(p, a2, p->child_cpu_ns);
+        else
+            ret = -EINVAL;
+        break;
+    }
+    case SYS_sysinfo: {
+        /* struct sysinfo (x86_64, 112 Б). Память в байтах, mem_unit = 1. */
+        uint8_t si[112];
+        memset(si, 0, sizeof(si));
+        uint64_t up = sched_get_time_ns() / 1000000000ULL;
+        uint64_t total = (uint64_t)pmm_total_pages() * 4096ULL;
+        uint64_t freeb = (uint64_t)pmm_free_pages_count() * 4096ULL;
+        uint16_t procs = 0;
+        uint32_t unit = 1;
+        memcpy(si + 0, &up, 8);
+        memcpy(si + 32, &total, 8);
+        memcpy(si + 40, &freeb, 8);
+        memcpy(si + 80, &procs, 2);
+        memcpy(si + 104, &unit, 4);
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, si, sizeof(si)) ? -EFAULT : 0;
+        break;
+    }
     case SYS_socket:
         ret = p ? sys_socket(p, a1, a2, a3) : -EBADF;
         break;
