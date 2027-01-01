@@ -83,6 +83,7 @@ uint64_t sched_spawn(void (*fn)(void *), void *arg, uint32_t priority);
 uint64_t sched_spawn_user(struct process *proc, uint64_t entry, uint64_t user_rsp,
                           uint64_t fs_base);
 void sched_terminate_current(void);
+void sched_terminate_from_irq(void);
 
 void sched_sleep_ms(uint64_t ms);
 void sched_block_current(void);
