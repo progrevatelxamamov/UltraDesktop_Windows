@@ -519,6 +519,8 @@ int64_t sys_mincore(struct process *p, uint64_t addr, uint64_t len,
 int64_t sys_flock(struct process *p, uint64_t fd, uint64_t op);
 int64_t sys_statx(struct process *p, uint64_t dirfd, uint64_t path_addr,
                   uint64_t flags, uint64_t mask, uint64_t buf_addr);
+int64_t sys_newfstatat(struct process *p, uint64_t dirfd, uint64_t path_addr,
+                       uint64_t buf_addr, uint64_t flags);
 int64_t ofd_read_kernel(struct process *p, struct open_file_desc *ofd,
                         void *kbuf, uint64_t count, int64_t pos_override);
 int64_t ofd_write_kernel(struct process *p, struct open_file_desc *ofd,
