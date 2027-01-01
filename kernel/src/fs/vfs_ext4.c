@@ -157,16 +157,28 @@ static int bd_unlock(struct ext4_blockdev *bdev)
     return 0;
 }
 
+/* Диагностика ошибок блочного уровня: первые несколько строк в лог. */
+static int s_bd_err_logs;
+
 static int bd_read(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id,
                    uint32_t blk_cnt)
 {
     struct ext4fs_data *data = data_of(bdev);
     uint64_t off = data->part_offset + blk_id * data->iface.ph_bsize;
     uint64_t len = (uint64_t)blk_cnt * data->iface.ph_bsize;
-    if (off + len > data->part_offset + data->part_size)
+    if (off + len > data->part_offset + data->part_size) {
+        if (s_bd_err_logs++ < 8)
+            kprintf(0, "[ext4] чтение за пределами раздела: блок %llu, %u шт.\n\r",
+                    (unsigned long long)blk_id, blk_cnt);
         return EIO;
-    if (disk_read_bytes(data->disk, off, (size_t)len, buf) != 0)
+    }
+    int rc = disk_read_bytes(data->disk, off, (size_t)len, buf);
+    if (rc != 0) {
+        if (s_bd_err_logs++ < 8)
+            kprintf(0, "[ext4] ошибка чтения диска: блок %llu, %u шт., код %d\n\r",
+                    (unsigned long long)blk_id, blk_cnt, rc);
         return EIO;
+    }
     return 0;
 }
 
@@ -816,6 +828,7 @@ static int ext4_mount_fn(struct vfs_mount *mnt, const char *source,
     data->registered = true;
     rc = ext4_mount(data->dev_name, data->mp, ro);
     if (rc) {
+        kprintf(0, "[ext4] шаг mount (%s): код %d\n\r", ro ? "ro" : "rw", rc);
         ext4_put_super(sb);
         return neg(rc);
     }
@@ -827,6 +840,7 @@ static int ext4_mount_fn(struct vfs_mount *mnt, const char *source,
     ext4_mount_setup_locks(data->mp, &s_ext4_locks);
     rc = ext4_get_sblock(data->mp, &data->esb);
     if (rc) {
+        kprintf(0, "[ext4] шаг get_sblock: код %d\n\r", rc);
         ext4_put_super(sb);
         return neg(rc);
     }
@@ -844,6 +858,7 @@ static int ext4_mount_fn(struct vfs_mount *mnt, const char *source,
     struct ext4_inode raw;
     rc = ext4_raw_inode_fill(data->mp, &ino, &raw);
     if (rc) {
+        kprintf(0, "[ext4] шаг корневой inode: код %d\n\r", rc);
         ext4_put_super(sb);
         return neg(rc);
     }
