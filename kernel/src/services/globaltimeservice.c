@@ -1,6 +1,7 @@
 #include "services/globaltimeservice.h"
 #include <kpcontrol.h>
 #include <stb.h>
+#include <io.h>
 
 /* Внешняя функция uACPI или аппаратного таймера ядра */
 extern uint64_t uacpi_kernel_get_nanoseconds_since_boot(void);
@@ -28,9 +29,56 @@ void time_init(void) {
             s_tz_name, s_tz_offset_min / 60);
 }
 
+static void cpuid_leaf(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(0));
+}
+
+/* Частота TSC из CPUID: лист 0x15 (точная), иначе лист 0x16 (base MHz).
+ * Возвращает 0, если процессор не сообщает частоту. */
+static uint64_t tsc_hz_from_cpuid(void) {
+    uint32_t a, b, c, d;
+    cpuid_leaf(0, &a, &b, &c, &d);
+    if (a >= 0x15) {
+        cpuid_leaf(0x15, &a, &b, &c, &d); /* a=denom, b=numer, c=crystal Hz */
+        if (a && b && c)
+            return (uint64_t)c * b / a;
+    }
+    if (a >= 0x16) {
+        cpuid_leaf(0x16, &a, &b, &c, &d); /* a=base MHz */
+        if (a)
+            return (uint64_t)a * 1000000ULL;
+    }
+    return 0;
+}
+
+/* Запасной монотонный источник: TSC от первого обращения.
+ * Используется, только если счётчик тиков прерываний не растёт. */
+static uint64_t s_tsc_hz;
+static uint64_t s_tsc_base;
+static bool s_tsc_ready;
+
+static uint64_t uptime_from_tsc(void) {
+    uint64_t d;
+    if (!s_tsc_ready) {
+        s_tsc_hz = tsc_hz_from_cpuid();
+        if (!s_tsc_hz)
+            return 0;
+        s_tsc_base = rdtsc();
+        s_tsc_ready = true;
+    }
+    d = rdtsc() - s_tsc_base;
+    /* d * 1e9 / hz без переполнения 64-битного произведения */
+    return (d / s_tsc_hz) * 1000000000ULL +
+           ((d % s_tsc_hz) * 1000000000ULL) / s_tsc_hz;
+}
+
 uint64_t time_get_uptime_ns(void) {
-    /* Интеграция с uACPI монотонным источником времени */
-    return uacpi_kernel_get_nanoseconds_since_boot();
+    /* Основной источник: счётчик тиков (sched_get_time_ns через uACPI).
+     * Если он молчит (ноль), берём TSC, иначе uptime застревает на 0. */
+    uint64_t t = uacpi_kernel_get_nanoseconds_since_boot();
+    if (t)
+        return t;
+    return uptime_from_tsc();
 }
 
 uint32_t time_get_uptime_ms(void) {

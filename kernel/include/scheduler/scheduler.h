@@ -103,5 +103,9 @@ thread_t *sched_get_by_tid(uint64_t tid);
 size_t    sched_get_thread_count(void);
 
 uint64_t sched_get_time_ns(void);
+/* Время простоя (нс): готовых потоков нет, работает загрузочный поток. */
+uint64_t sched_get_idle_ns(void);
+/* Loadavg 1/5/15 мин в формате Linux (11 бит дроби); out и running - необязательны. */
+void sched_get_loadavg(uint64_t out[3], uint32_t *running);
 
 #endif
