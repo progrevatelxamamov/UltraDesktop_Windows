@@ -1576,8 +1576,13 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             ret = -EBADF;
         else if (ofd->kind == OFD_KIND_MEMFD)
             ret = memfd_truncate_obj((struct memfd_obj *)ofd->obj, a2);
-        else
-            ret = -EINVAL; /* VFS: нет fd-truncate в нашем слое */
+        else if (ofd->kind == OFD_KIND_VFS && ofd->path[0]) {
+            if ((ofd->flags & O_ACCMODE) == O_RDONLY || (int64_t)a2 < 0)
+                ret = -EINVAL;
+            else
+                ret = vfs_truncate(ofd->path, a2);
+        } else
+            ret = -EINVAL;
         break;
     }
     case SYS_sync:
@@ -1926,6 +1931,184 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = (p->cred.euid != 0) ? -EPERM : 0;
         break;
     }
+    case SYS_umask:
+        ret = (int64_t)vfs_umask_set((uint32_t)a1);
+        break;
+    case SYS_creat:
+        /* creat(path, mode) == open(path, O_CREAT|O_WRONLY|O_TRUNC, mode) */
+        ret = p ? sys_open(p, a1, 0x241, a2) : -EBADF;
+        break;
+    case SYS_mknod:
+        /* mknod(path, mode, dev) == mknodat(AT_FDCWD, path, mode, dev) */
+        ret = p ? sys_at_common(p, SYS_mknodat, (uint64_t)-100LL, a1, a2, a3, 0, 0) : -EFAULT;
+        break;
+    case SYS_truncate: {
+        char upath[256], apath[512];
+        int r;
+        if (!p) {
+            ret = -EFAULT;
+            break;
+        }
+        r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)a1, sizeof(upath));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        r = sys_make_absolute(p, upath, apath, sizeof(apath));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        ret = ((int64_t)a2 < 0) ? -EINVAL : vfs_truncate(apath, a2);
+        break;
+    }
+    case SYS_fchdir: {
+        struct open_file_desc *ofd = p ? process_fd_get(p, (int)a1) : NULL;
+        if (!ofd) {
+            ret = -EBADF;
+            break;
+        }
+        if (ofd->kind != OFD_KIND_VFS || !ofd->path[0]) {
+            ret = -ENOTDIR;
+            break;
+        }
+        ret = vfs_chdir(ofd->path);
+        if (ret == 0) {
+            strncpy(p->cwd, ofd->path, sizeof(p->cwd) - 1);
+            p->cwd[sizeof(p->cwd) - 1] = 0;
+        }
+        break;
+    }
+    case SYS_fchmod:
+    case SYS_fchown: {
+        struct open_file_desc *ofd = p ? process_fd_get(p, (int)a1) : NULL;
+        if (!ofd || ofd->kind != OFD_KIND_VFS || !ofd->path[0]) {
+            ret = -EBADF;
+            break;
+        }
+        ret = (nr == SYS_fchmod) ? vfs_chmod(ofd->path, (vfs_mode_t)a2)
+                                 : vfs_chown(ofd->path, (vfs_uid_t)a2, (vfs_gid_t)a3);
+        break;
+    }
+    case SYS_lchown: {
+        /* Символическая ссылка: владелец самой ссылки не ведётся, цель не трогаем (no-op). */
+        char upath[256], apath[512];
+        struct vfs_stat st;
+        int r;
+        if (!p) {
+            ret = -EFAULT;
+            break;
+        }
+        r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)a1, sizeof(upath));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        r = sys_make_absolute(p, upath, apath, sizeof(apath));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        if (vfs_lstat(apath, &st) == 0 && (st.mode & S_IFMT) == S_IFLNK) {
+            ret = 0;
+            break;
+        }
+        ret = vfs_chown(apath, (vfs_uid_t)a2, (vfs_gid_t)a3);
+        break;
+    }
+    case SYS_setresuid:
+    case SYS_setresgid: {
+        /* -1 = не менять. Без root новые значения - из real/effective (saved не ведётся). */
+        int is_uid = (nr == SYS_setresuid);
+        int32_t rv = (int32_t)a1;
+        int32_t ev = (int32_t)a2;
+        int32_t sv = (int32_t)a3;
+        uint32_t r_old, e_old;
+        if (!p) {
+            ret = -EPERM;
+            break;
+        }
+        r_old = is_uid ? (uint32_t)p->cred.uid : (uint32_t)p->cred.gid;
+        e_old = is_uid ? (uint32_t)p->cred.euid : (uint32_t)p->cred.egid;
+        if (p->cred.euid != 0) {
+            int32_t vals[3] = {rv, ev, sv};
+            for (int i = 0; i < 3; i++) {
+                if (vals[i] != -1 && (uint32_t)vals[i] != r_old && (uint32_t)vals[i] != e_old) {
+                    ret = -EPERM;
+                    break;
+                }
+            }
+            if (ret == -EPERM)
+                break;
+        }
+        if (rv != -1) {
+            if (is_uid) p->cred.uid = (vfs_uid_t)rv;
+            else        p->cred.gid = (vfs_gid_t)rv;
+        }
+        if (ev != -1) {
+            if (is_uid) p->cred.euid = (vfs_uid_t)ev;
+            else        p->cred.egid = (vfs_gid_t)ev;
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_getresuid:
+    case SYS_getresgid: {
+        uint32_t v[3];
+        if (!p) {
+            ret = -EFAULT;
+            break;
+        }
+        if (nr == SYS_getresuid) {
+            v[0] = (uint32_t)p->cred.uid;
+            v[1] = (uint32_t)p->cred.euid;
+        } else {
+            v[0] = (uint32_t)p->cred.gid;
+            v[1] = (uint32_t)p->cred.egid;
+        }
+        v[2] = v[1]; /* saved ID не ведётся: равен effective */
+        if (sys_copy_to_user(p, (void *)(uintptr_t)a1, &v[0], 4) != 0 ||
+            sys_copy_to_user(p, (void *)(uintptr_t)a2, &v[1], 4) != 0 ||
+            sys_copy_to_user(p, (void *)(uintptr_t)a3, &v[2], 4) != 0)
+            ret = -EFAULT;
+        else
+            ret = 0;
+        break;
+    }
+    case SYS_setfsuid:
+        /* fsuid не отдельный: всегда равен euid, возвращаем текущее значение */
+        ret = p ? (int64_t)p->cred.euid : 0;
+        break;
+    case SYS_setfsgid:
+        ret = p ? (int64_t)p->cred.egid : 0;
+        break;
+    case SYS_pause:
+        /* Ждём любого доставленного сигнала, как и в fcntl_lock (опрос + yield). */
+        for (;;) {
+            if (cur && signal_interruptible(cur)) {
+                ret = -EINTR;
+                break;
+            }
+            yield_cpu();
+        }
+        break;
+    case SYS_sched_get_priority_max:
+    case SYS_sched_get_priority_min: {
+        /* SCHED_OTHER(0): 0; SCHED_FIFO(1)/SCHED_RR(2): 1..99 */
+        int pol = (int)a1;
+        if (pol == 0)
+            ret = 0;
+        else if (pol == 1 || pol == 2)
+            ret = (nr == SYS_sched_get_priority_max) ? 99 : 1;
+        else
+            ret = -EINVAL;
+        break;
+    }
+    case SYS_fadvise64:
+    case SYS_sync_file_range:
+        /* Подсказки кэша не используются: проверяем только fd. */
+        ret = (p && process_fd_get(p, (int)a1)) ? 0 : -EBADF;
+        break;
     case SYS_utime:
     case SYS_utimes:
         ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;
