@@ -41,6 +41,7 @@
 #define OFD_KIND_PIDFD         11
 #define OFD_KIND_UNXSOCK       12
 #define OFD_KIND_IORING        13
+#define OFD_KIND_MQ            14
 
 /* Внутренний флаг региона: страницы принадлежат объекту (memfd), unmap их
    не освобождает; aux держит ссылку на объект. */

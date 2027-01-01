@@ -1473,6 +1473,9 @@ void extra_ofd_release(int kind, void *obj)
     case OFD_KIND_IORING:
         iouring_obj_release(obj);
         break;
+    case OFD_KIND_MQ:
+        mq_desc_release(obj);
+        break;
     default:
         break;
     }

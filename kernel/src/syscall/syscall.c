@@ -411,6 +411,9 @@ static int sys_fstat(struct process *p, struct open_file_desc *ofd,
     } else if (ofd->kind == OFD_KIND_PIPE) {
         st.mode = S_IFIFO | 0600;
         st.nlink = 1;
+    } else if (ofd->kind == OFD_KIND_MQ) {
+        st.mode = S_IFREG | 0600;
+        st.nlink = 1;
     } else if (ofd->kind == OFD_KIND_TIMERFD || ofd->kind == OFD_KIND_EVENTFD ||
                ofd->kind == OFD_KIND_SIGNALFD || ofd->kind == OFD_KIND_INOTIFY ||
                ofd->kind == OFD_KIND_PIDFD || ofd->kind == OFD_KIND_IORING) {
@@ -466,7 +469,8 @@ static int sys_lseek(struct process *p, struct open_file_desc *ofd,
         ofd->kind == OFD_KIND_PIPE || ofd->kind == OFD_KIND_UNXSOCK ||
         ofd->kind == OFD_KIND_TIMERFD || ofd->kind == OFD_KIND_EVENTFD ||
         ofd->kind == OFD_KIND_SIGNALFD || ofd->kind == OFD_KIND_INOTIFY ||
-        ofd->kind == OFD_KIND_PIDFD || ofd->kind == OFD_KIND_IORING)
+        ofd->kind == OFD_KIND_PIDFD || ofd->kind == OFD_KIND_IORING ||
+        ofd->kind == OFD_KIND_MQ)
         return -ESPIPE;
     return -EINVAL;
 }
@@ -2441,6 +2445,39 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_flistxattr:
     case SYS_fremovexattr:
         ret = xattr_fd_check(p, a1);
+        break;
+    case SYS_mq_open:
+        ret = sys_mq_open(p, a1, a2, a3, a4);
+        break;
+    case SYS_mq_unlink:
+        ret = sys_mq_unlink(p, a1);
+        break;
+    case SYS_mq_timedsend:
+        ret = sys_mq_timedsend(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_mq_timedreceive:
+        ret = sys_mq_timedreceive(p, a1, a2, a3, a4, a5);
+        break;
+    case SYS_mq_notify:
+        ret = sys_mq_notify(p, a1, a2);
+        break;
+    case SYS_mq_getsetattr:
+        ret = sys_mq_getsetattr(p, a1, a2, a3);
+        break;
+    case SYS_ustat:
+        ret = sys_ustat(p, a1, a2);
+        break;
+    case SYS_sysfs:
+        ret = sys_sysfs(p, a1, a2, a3);
+        break;
+    case SYS_acct:
+        ret = sys_acct(p, a1);
+        break;
+    case SYS_quotactl:
+        ret = sys_quotactl(p, a1, a2, a3, a4);
+        break;
+    case SYS_set_mempolicy:
+        ret = sys_set_mempolicy(p, a1, a2, a3);
         break;
     case SYS_msgget:
     case SYS_msgsnd:

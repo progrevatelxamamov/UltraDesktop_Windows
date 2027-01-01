@@ -115,7 +115,7 @@ struct syscall_regs {
 #define SYS_sendmmsg        307
 #define SYS_setns           308
 #define SYS_get_mempolicy   239
-#define SYS_mbind           240
+#define SYS_mbind           237
 #define SYS_mlock2          325
 #define SYS_getcpu          309
 #define SYS_renameat2       316
@@ -290,6 +290,32 @@ struct syscall_regs {
 #define SYS_msgrcv          70
 #define SYS_msgctl          71
 #define SYS_semtimedop      220
+#define SYS_ustat           136
+#define SYS_sysfs           139
+#define SYS_acct            163
+#define SYS_quotactl        179
+#define SYS_set_mempolicy   238
+#define SYS_mq_open         240
+#define SYS_mq_unlink       241
+#define SYS_mq_timedsend    242
+#define SYS_mq_timedreceive 243
+#define SYS_mq_notify       244
+#define SYS_mq_getsetattr   245
+int64_t sys_mq_open(struct process *p, uint64_t name, uint64_t oflag, uint64_t mode, uint64_t attr);
+int64_t sys_mq_unlink(struct process *p, uint64_t name);
+int64_t sys_mq_timedsend(struct process *p, uint64_t fd, uint64_t msg, uint64_t len, uint64_t prio,
+                         uint64_t abs_timeout);
+int64_t sys_mq_timedreceive(struct process *p, uint64_t fd, uint64_t msg, uint64_t len,
+                            uint64_t prio, uint64_t abs_timeout);
+int64_t sys_mq_notify(struct process *p, uint64_t fd, uint64_t sevp);
+int64_t sys_mq_getsetattr(struct process *p, uint64_t fd, uint64_t newattr, uint64_t oldattr);
+void mq_desc_release(void *obj);
+int mq_poll_mask(struct open_file_desc *ofd);
+int64_t sys_ustat(struct process *p, uint64_t dev, uint64_t ubuf);
+int64_t sys_sysfs(struct process *p, uint64_t option, uint64_t a1, uint64_t a2);
+int64_t sys_acct(struct process *p, uint64_t filename);
+int64_t sys_quotactl(struct process *p, uint64_t cmd, uint64_t special, uint64_t id, uint64_t addr);
+int64_t sys_set_mempolicy(struct process *p, uint64_t mode, uint64_t nmask, uint64_t maxnode);
 int64_t sys_sysv_ipc(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                      uint64_t a4, uint64_t a5);
 #define SYS_membarrier      324
