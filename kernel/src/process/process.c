@@ -965,6 +965,115 @@ struct open_file_desc *process_fd_get(struct process *p, int fd)
     return p->fds[fd];
 }
 
+/* ---- Блокировки записей (fcntl F_SETLK/F_GETLK) ---- */
+
+#define PLOCK_MAX 256
+#define PLOCK_INF INT64_MAX
+
+struct plock_rec {
+    bool used;
+    char path[PROCESS_PATH_MAX];
+    uint64_t owner;
+    int type;
+    int64_t start;
+    int64_t end; /* не включая; PLOCK_INF = до конца файла */
+};
+
+static struct plock_rec g_plocks[PLOCK_MAX];
+
+static bool plock_overlap(const struct plock_rec *l, int64_t s, int64_t e)
+{
+    return l->start < e && s < l->end;
+}
+
+/* Конфликт: другой владелец, пересекающийся диапазон, и хотя бы одна запись - на запись. */
+bool process_lock_find_conflict(const char *path, uint64_t owner, int type,
+                                int64_t start, int64_t end,
+                                struct process_lock_info *out)
+{
+    for (int i = 0; i < PLOCK_MAX; i++) {
+        const struct plock_rec *l = &g_plocks[i];
+        if (!l->used || l->owner == owner || strcmp(l->path, path) != 0)
+            continue;
+        if (!plock_overlap(l, start, end))
+            continue;
+        if (type != 1 && l->type != 1)
+            continue; /* чтение с чтением не конфликтует */
+        if (out) {
+            out->type = l->type;
+            out->start = l->start;
+            out->end = l->end;
+            out->owner = l->owner;
+        }
+        return true;
+    }
+    return false;
+}
+
+static int plock_alloc(void)
+{
+    for (int i = 0; i < PLOCK_MAX; i++)
+        if (!g_plocks[i].used)
+            return i;
+    return -1;
+}
+
+static void plock_add(const char *path, uint64_t owner, int type,
+                      int64_t start, int64_t end)
+{
+    int i = plock_alloc();
+    if (i < 0)
+        return;
+    struct plock_rec *l = &g_plocks[i];
+    l->used = true;
+    strncpy(l->path, path, sizeof(l->path) - 1);
+    l->path[sizeof(l->path) - 1] = 0;
+    l->owner = owner;
+    l->type = type;
+    l->start = start;
+    l->end = end;
+}
+
+/* Наложить блокировку (type 0/1) или снять (type 2) для владельца на [start,end).
+   Свои пересекающиеся записи режутся на части. */
+int process_lock_apply(const char *path, uint64_t owner, int type,
+                       int64_t start, int64_t end)
+{
+    /* Сначала вырезаем [start,end) из своих записей (сохраняя хвосты). */
+    for (int i = 0; i < PLOCK_MAX; i++) {
+        struct plock_rec *l = &g_plocks[i];
+        if (!l->used || l->owner != owner || strcmp(l->path, path) != 0)
+            continue;
+        if (!plock_overlap(l, start, end))
+            continue;
+        int old_type = l->type;
+        int64_t ls = l->start, le = l->end;
+        l->used = false;
+        if (ls < start)
+            plock_add(path, owner, old_type, ls, start);
+        if (end < le)
+            plock_add(path, owner, old_type, end, le);
+    }
+    if (type == 2)
+        return 0;
+    if (plock_alloc() < 0)
+        return -ENOLCK;
+    plock_add(path, owner, type, start, end);
+    return 0;
+}
+
+void process_lock_release_path(uint64_t owner, const char *path)
+{
+    (void)process_lock_apply(path, owner, 2, 0, PLOCK_INF);
+}
+
+void process_lock_release_owner(uint64_t owner)
+{
+    for (int i = 0; i < PLOCK_MAX; i++)
+        if (g_plocks[i].used && g_plocks[i].owner == owner)
+            g_plocks[i].used = false;
+}
+
 int process_fd_close(struct process *p, int fd)
 {
     struct open_file_desc *ofd = process_fd_get(p, fd);
@@ -972,6 +1081,9 @@ int process_fd_close(struct process *p, int fd)
         return -EBADF;
     p->fds[fd] = NULL;
     p->fd_cloexec[fd] = 0;
+    /* POSIX: закрытие любого fd файла снимает все блокировки процесса на нём. */
+    if (ofd->kind == OFD_KIND_VFS && ofd->path[0])
+        process_lock_release_path(p->pid, ofd->path);
     process_ofd_release(ofd);
     return 0;
 }
@@ -1203,6 +1315,7 @@ void process_exit(struct process *p, int code)
 {
     if (!p)
         return;
+    process_lock_release_owner(p->pid);
     p->exit_code = code;
     p->exited = true;
     if (p->thread_count <= 0) {

@@ -892,6 +892,80 @@ static int sys_path_op(struct process *p, uint64_t a1, uint64_t a2,
     }
 }
 
+/* fcntl F_GETLK/F_SETLK/F_SETLKW: struct flock (x86_64): type@0 whence@2 start@8 len@16 pid@24, размер 32. */
+static int64_t fcntl_lock(struct process *p, thread_t *cur,
+                          struct open_file_desc *ofd, int cmd, uint64_t arg)
+{
+    if (ofd->kind != OFD_KIND_VFS || !ofd->path[0])
+        return -EINVAL; /* блокировки записей только у обычных файлов */
+    uint8_t fl[32];
+    if (sys_copy_from_user(p, fl, (const void *)(uintptr_t)arg, sizeof(fl)) != 0)
+        return -EFAULT;
+    int16_t type = *(int16_t *)(fl + 0);
+    int16_t whence = *(int16_t *)(fl + 2);
+    int64_t start = *(int64_t *)(fl + 8);
+    int64_t len = *(int64_t *)(fl + 16);
+    if (type != 0 && type != 1 && type != 2) /* F_RDLCK, F_WRLCK, F_UNLCK */
+        return -EINVAL;
+    int64_t base;
+    if (whence == 0) { /* SEEK_SET */
+        base = 0;
+    } else if (whence == 1) { /* SEEK_CUR */
+        int64_t pos = vfs_lseek(ofd->vfd, 0, 1);
+        if (pos < 0)
+            return pos;
+        base = pos;
+    } else if (whence == 2) { /* SEEK_END */
+        struct vfs_stat st;
+        int r = vfs_fstat(ofd->vfd, &st);
+        if (r < 0)
+            return r;
+        base = (int64_t)st.size;
+    } else {
+        return -EINVAL;
+    }
+    int64_t s = base + start;
+    int64_t e;
+    if (s < 0)
+        return -EINVAL;
+    if (len == 0) {
+        e = INT64_MAX;
+    } else if (len > 0) {
+        e = (s > INT64_MAX - len) ? INT64_MAX : s + len;
+    } else { /* отрицательная длина: диапазон [s+len, s) */
+        if (len < -s)
+            return -EINVAL;
+        e = s;
+        s = s + len;
+    }
+    uint64_t owner = p->pid;
+    if (cmd == 5) { /* F_GETLK */
+        struct process_lock_info c;
+        if (process_lock_find_conflict(ofd->path, owner, type, s, e, &c)) {
+            *(int16_t *)(fl + 0) = (int16_t)c.type;
+            *(int16_t *)(fl + 2) = 0;
+            *(int64_t *)(fl + 8) = c.start;
+            *(int64_t *)(fl + 16) = (c.end == INT64_MAX) ? 0 : c.end - c.start;
+            *(int32_t *)(fl + 24) = (int32_t)c.owner;
+        } else {
+            *(int16_t *)(fl + 0) = 2; /* F_UNLCK: конфликтов нет */
+        }
+        return sys_copy_to_user(p, (void *)(uintptr_t)arg, fl, sizeof(fl)) ? -EFAULT : 0;
+    }
+    if (type != 2) { /* захват: ждём (SETLKW) или сразу EAGAIN (SETLK) */
+        for (;;) {
+            if (!process_lock_find_conflict(ofd->path, owner, type, s, e, NULL))
+                break;
+            if (cmd == 6)
+                return -EAGAIN;
+            if (cur && signal_interruptible(cur))
+                return -EINTR;
+            yield_cpu();
+        }
+    }
+    return process_lock_apply(ofd->path, owner, type, s, e);
+}
+
 int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6,
                          struct syscall_regs *regs)
@@ -1334,6 +1408,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             if (nfd >= 0 && cmd == 1030)
                 p->fd_cloexec[nfd] = 1; /* FD_CLOEXEC только у нового fd */
             ret = nfd;
+        } else if (cmd == 5 || cmd == 6 || cmd == 7) { /* F_GETLK/F_SETLK/F_SETLKW */
+            ret = fcntl_lock(p, cur, ofd, (int)cmd, a3);
         } else if (cmd == 1033) { /* F_ADD_SEALS (memfd) */
             if (ofd->kind != OFD_KIND_MEMFD) {
                 ret = -EBADF;
