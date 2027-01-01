@@ -2442,6 +2442,16 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_fremovexattr:
         ret = xattr_fd_check(p, a1);
         break;
+    case SYS_msgget:
+    case SYS_msgsnd:
+    case SYS_msgrcv:
+    case SYS_msgctl:
+    case SYS_semget:
+    case SYS_semop:
+    case SYS_semctl:
+    case SYS_semtimedop:
+        ret = sys_sysv_ipc(p, nr, a1, a2, a3, a4, a5);
+        break;
     case SYS_utime:
     case SYS_utimes:
         ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;
