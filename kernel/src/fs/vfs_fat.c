@@ -252,29 +252,20 @@ static int fat_lookup(struct vfs_inode *dir, struct vfs_dentry *dentry)
     char path[FAT_PATH_MAX];
     int err = build_path(sb, dentry, path, sizeof(path));
     if (err) {
-        kprintf(0, "[fat] lookup %s: путь не построен (%d)\n\r",
-                dentry->d_name ? dentry->d_name : "?", err);
         return err;
     }
-    kprintf(0, "[fat] lookup %s: запрос\n\r", path);
     FILINFO fno;
     FRESULT fr = f_stat(path, &fno);
     if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
-        kprintf(0, "[fat] lookup %s: не найден (%d)\n\r", path, (int)fr);
         return 0;
     }
     if (fr) {
-        kprintf(0, "[fat] lookup %s: отказ f_stat (%d)\n\r", path, (int)fr);
         return fr_to_errno(fr);
     }
     dentry->d_inode = make_inode(sb, path, &fno);
     if (!dentry->d_inode) {
-        kprintf(0, "[fat] lookup %s: нет памяти под inode\n\r", path);
         return -ENOMEM;
     }
-    kprintf(0, "[fat] lookup %s: найден %s, размер %llu\n\r", path,
-            (fno.fattrib & AM_DIR) ? "каталог" : "файл",
-            (unsigned long long)fno.fsize);
     return 0;
 }
 
@@ -599,18 +590,13 @@ static int fat_dir_iterate(struct vfs_file *file, void *ctx,
     DIR dp;
     FRESULT fr = f_opendir(&dp, ip->path);
     if (fr) {
-        kprintf(0, "[fat] readdir %s: отказ f_opendir (%d)\n\r", ip->path,
-                (int)fr);
         return fr_to_errno(fr);
     }
-    kprintf(0, "[fat] readdir %s: каталог открыт\n\r", ip->path);
     FILINFO fno;
     int count = 0;
     for (;;) {
         fr = f_readdir(&dp, &fno);
         if (fr) {
-            kprintf(0, "[fat] readdir %s: отказ f_readdir (%d)\n\r", ip->path,
-                    (int)fr);
             f_closedir(&dp);
             return fr_to_errno(fr);
         }
@@ -621,21 +607,14 @@ static int fat_dir_iterate(struct vfs_file *file, void *ctx,
         uint32_t dt = (fno.fattrib & AM_DIR) ? DT_DIR : DT_REG;
         char full[FAT_PATH_MAX];
         snprintf(full, sizeof(full), "%s/%s", ip->path, fno.fname);
-        kprintf(0, "[fat] readdir %s: элемент %s (%s, размер %llu)\n\r",
-                ip->path, fno.fname,
-                (dt == DT_DIR) ? "каталог" : "файл",
-                (unsigned long long)fno.fsize);
         if (filldir(ctx, fno.fname, strlen(fno.fname), hash_path(full), dt,
                     pos) != 0) {
-            kprintf(0, "[fat] readdir %s: остановлен filldir на %s\n\r",
-                    ip->path, fno.fname);
             break;
         }
         pos++;
         count++;
     }
     f_closedir(&dp);
-    kprintf(0, "[fat] readdir %s: готово, элементов %d\n\r", ip->path, count);
     return 0;
 }
 
@@ -706,10 +685,8 @@ static int fat_mount_fn(struct vfs_mount *mnt, const char *source,
 {
     (void)options;
     (void)flags;
-    kprintf(0, "[fat] mount: запрос, источник %s\n\r", source ? source : "(нет)");
     struct fatfs_data *data = calloc(1, sizeof(*data));
     if (!data) {
-        kprintf(0, "[fat] mount: отказ, нет памяти под данные тома\n\r");
         return -ENOMEM;
     }
     data->pdrv = -1;
@@ -717,32 +694,24 @@ static int fat_mount_fn(struct vfs_mount *mnt, const char *source,
     sb->s_op = &fat_super_ops;
     sb->s_data = data;
     if (!source || !*source) {
-        kprintf(0, "[fat] mount: отказ, источник не задан\n\r");
         fat_put_super(sb);
         return -ENODEV;
     }
     uint64_t off = 0, size = 0;
     int err = part_get_block(source, &data->disk, &off, &size);
     if (err) {
-        kprintf(0, "[fat] mount %s: отказ part_get_block (%d)\n\r", source, err);
         fat_put_super(sb);
         return err;
     }
-    kprintf(0, "[fat] mount %s: раздел смещение %llu, размер %llu\n\r", source,
-            (unsigned long long)off, (unsigned long long)size);
     data->part_offset = off;
     data->part_size = size;
     data->pdrv = fatdisk_attach(data->disk, off, size);
     if (data->pdrv < 0) {
-        kprintf(0, "[fat] mount %s: отказ fatdisk_attach (%d)\n\r", source,
-                data->pdrv);
         fat_put_super(sb);
         return -ENODEV;
     }
-    kprintf(0, "[fat] mount %s: диск подключён как %d:\n\r", source, data->pdrv);
     data->fs = calloc(1, sizeof(FATFS));
     if (!data->fs) {
-        kprintf(0, "[fat] mount %s: отказ, нет памяти под FATFS\n\r", source);
         fat_put_super(sb);
         return -ENOMEM;
     }
@@ -750,32 +719,25 @@ static int fat_mount_fn(struct vfs_mount *mnt, const char *source,
     snprintf(drv, sizeof(drv), "%d:", data->pdrv);
     FRESULT fr = f_mount(data->fs, drv, 1);
     if (fr) {
-        kprintf(0, "[fat] mount %s: отказ f_mount (%d)\n\r", drv, (int)fr);
         fat_put_super(sb);
         return fr_to_errno(fr);
     }
-    kprintf(0, "[fat] mount %s: f_mount успешно\n\r", drv);
     char rootpath[32];
     snprintf(rootpath, sizeof(rootpath), "%d:/", data->pdrv);
     FILINFO fno;
     memset(&fno, 0, sizeof(fno));
     fr = f_stat(rootpath, &fno);
     if (fr) {
-        kprintf(0, "[fat] mount %s: f_stat корня (%d), считаем каталогом\n\r",
-                rootpath, (int)fr);
         memset(&fno, 0, sizeof(fno));
         fno.fattrib = AM_DIR;
     } else {
-        kprintf(0, "[fat] mount %s: корень найден\n\r", rootpath);
     }
     sb->s_root = make_inode(sb, rootpath, &fno);
     if (!sb->s_root) {
-        kprintf(0, "[fat] mount %s: отказ, нет памяти под корневой inode\n\r", rootpath);
         fat_put_super(sb);
         return -ENOMEM;
     }
     sb->dev = data->disk ? (vfs_dev_t)((8ULL << 32) | data->disk->id) : 0;
-    kprintf(0, "[fat] mount %s: смонтирован\n\r", source);
     return 0;
 }
 

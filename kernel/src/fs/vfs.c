@@ -1698,15 +1698,6 @@ static void collect_disk_cb(disk_t *d, void *ctx)
         c->disks[c->count++] = d;
 }
 
-static void log_mount_cb(const char *source, const char *target,
-                         const char *fstype, uint32_t flags, void *ctx)
-{
-    (void)ctx;
-    (void)flags;
-    kprintf(0, "[vfs] mount %s on %s type %s (%s)\n\r", source, target, fstype,
-            (flags & VFS_RDONLY) ? "ro" : "rw");
-}
-
 static const char *automount_fs_hint(struct part_entry *e, int scheme,
                                      bool *skip)
 {
@@ -1790,8 +1781,6 @@ static void vfs_pivot_root(struct vfs_mount *new_root)
     s_cwd_dentry = new_root->mnt_root;
     s_cwd_list = NULL;
     vfs_unlock();
-    kprintf(0, "[vfs] pivot_root: %s is now on /\n\r",
-            new_root->source ? new_root->source : "?");
 }
 
 static void automount_disk(disk_t *disk)
@@ -1799,8 +1788,6 @@ static void automount_disk(disk_t *disk)
     struct part_table_info info;
     int err = part_read_table(disk, &info);
     if (!err && info.scheme != PART_SCHEME_NONE) {
-        kprintf(0, "[vfs] %s: scheme=%s partitions=%d\n\r", disk->name,
-                part_scheme_name(info.scheme), info.partition_count);
         struct part_entry parts[32];
         int n = part_list(disk, parts, 32);
         if (n < 0)
@@ -1809,15 +1796,11 @@ static void automount_disk(disk_t *disk)
             struct part_entry *e = &parts[i];
             if (!e->is_logical && (e->mbr_type == 0x05 || e->mbr_type == 0x0F ||
                                    e->mbr_type == 0x85)) {
-                kprintf(0, "[vfs] %s: extended container, skipping\n\r",
-                        e->name);
                 continue;
             }
             bool skip = false;
             const char *hint = automount_fs_hint(e, info.scheme, &skip);
             if (skip) {
-                kprintf(0, "[vfs] %s: swap/boot partition, skipping\n\r",
-                        e->name);
                 continue;
             }
             bool is_root = bootcmd_is_root_partition(disk, e);
@@ -1843,21 +1826,14 @@ static void automount_disk(disk_t *disk)
                     r = vfs_mount(src, tgt, hint, 0, NULL);
                 if (r != 0)
                     r = vfs_mount(src, tgt, NULL, 0, NULL);
-                if (r == 0)
-                    kprintf(0, "[vfs] root mount on / failed, mounted %s on %s\n\r", src, tgt);
                 is_root = false;
             }
             if (r == 0) {
-                kprintf(0, "[vfs] automount %s on %s (%s)\n\r", src, tgt,
-                        part_scheme_name(info.scheme));
                 if (is_root) {
                     vfs_pivot_root(rmnt);
                     bootcmd_set_root_mounted(true);
-                    kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
                 }
-            } else
-                kprintf(0, "[vfs] %s: no filesystem recognized (%d)\n\r",
-                        e->name, r);
+            }
         }
         return;
     }
@@ -1874,12 +1850,9 @@ static void automount_disk(disk_t *disk)
         struct vfs_mount *rmnt = NULL;
         int r = vfs_mount_impl(src, tgt, NULL, 0, NULL, &rmnt);
         if (r == 0) {
-            kprintf(0, "[vfs] automount %s on %s (whole disk)\n\r", src,
-                    tgt);
             if (is_root) {
                 vfs_pivot_root(rmnt);
                 bootcmd_set_root_mounted(true);
-                kprintf(0, "[vfs] root filesystem %s mounted on /\n\r", src);
             }
         }
     }
@@ -1958,8 +1931,6 @@ static int vfs_detach_disk_mounts(disk_t *disk)
             if (!mount_matches_disk(m, disk->name))
                 continue;
             if (mount_is_busy(m)) {
-                kprintf(0, "[vfs] %s: mount %s занят, detach отложен\n\r",
-                        disk->name, m->target ? m->target : "?");
                 continue;
             }
             victim = m;
@@ -1967,9 +1938,6 @@ static int vfs_detach_disk_mounts(disk_t *disk)
         }
         if (!victim)
             break;
-        kprintf(0, "[vfs] %s: detach mount %s on %s\n\r", disk->name,
-                victim->source ? victim->source : "?",
-                victim->target ? victim->target : "?");
         if (victim->target && strcmp(victim->target, "/") == 0)
             flags |= 2;
         flags |= 1;
@@ -1989,7 +1957,6 @@ static void vfs_disk_notify(void *ctx, disk_t *disk, bool added)
         /* Диск появился после vfs_init (USB-флешка с корнем,
            подошедшая позже NVMe): перерезолвить корень по GUID
            и смонтировать этот диск обычным automount-путём. */
-        kprintf(0, "[vfs] hotplug: disk %s appeared, automount\n\r", disk->name);
         bootcmd_resolve();
         automount_disk(disk);
         return;
@@ -2031,7 +1998,6 @@ void vfs_init(void)
     int err = do_mount_fs(&vfs_fs_devfs_type, "devfs", "/", NULL, NULL, 0, NULL,
                           &root_mnt);
     if (err) {
-        kprintf(0, "[vfs] root mount failed: %d\n\r", err);
         vfs_unlock();
         return;
     }
@@ -2039,28 +2005,21 @@ void vfs_init(void)
     s_cwd_dentry = root_mnt->mnt_root;
     s_cwd_list = NULL;
     vfs_unlock();
-    kprintf(0, "[vfs] devfs mounted on /\n\r");
     /* devfs и на /dev: после pivot_root на корневой диск этот mount
      * останется виртуальной ФС нового корня (switchroot из initramfs). */
     vfsdev_ensure_dir("/dev");
-    if (vfs_mount("devfs", "/dev", "devfs", 0, NULL) == 0)
-        kprintf(0, "[vfs] devfs mounted on /dev\n\r");
+    vfs_mount("devfs", "/dev", "devfs", 0, NULL);
     struct disk_collect coll;
     memset(&coll, 0, sizeof(coll));
     disk_foreach(collect_disk_cb, &coll);
     for (int i = 0; i < coll.count; i++)
         automount_disk(coll.disks[i]);
-    kprintf(0, "[vfs] mounts:\n\r");
-    vfs_mount_list(log_mount_cb, NULL);
     if (bootcmd_root_mounted()) {
         struct vfs_stat st;
         if (vfs_stat("/dev", &st) != 0)
             vfs_mkdir("/dev", 0755);
-        int r = mount_by_target("/dev")
-                    ? -EEXIST
-                    : vfs_mount("devfs", "/dev", "devfs", 0, NULL);
-        if (r == 0)
-            kprintf(0, "[vfs] devfs mounted on /dev\n\r");
+        if (!mount_by_target("/dev"))
+            vfs_mount("devfs", "/dev", "devfs", 0, NULL);
         vfs_chdir("/");
     }
     /* procfs на /proc (только чтение, содержимое при open) */
@@ -2068,12 +2027,10 @@ void vfs_init(void)
         struct vfs_stat st;
         if (vfs_stat("/proc", &st) != 0)
             vfs_mkdir("/proc", 0555);
-        if (vfs_mount("proc", "/proc", "proc", 0, NULL) == 0)
-            kprintf(0, "[vfs] procfs mounted on /proc\n\r");
+        vfs_mount("proc", "/proc", "proc", 0, NULL);
         if (vfs_stat("/sys", &st) != 0)
             vfs_mkdir("/sys", 0555);
-        if (vfs_mount("sysfs", "/sys", "sysfs", 0, NULL) == 0)
-            kprintf(0, "[vfs] sysfs mounted on /sys\n\r");
+        vfs_mount("sysfs", "/sys", "sysfs", 0, NULL);
     }
     /* настоящий tmpfs для /dev/shm (shm_open по-прежнему идёт через
        реестр memfd в syscall.c, а обычные файлы - через tmpfs) */
@@ -2081,9 +2038,7 @@ void vfs_init(void)
         struct vfs_stat st;
         if (vfs_stat("/dev/shm", &st) != 0)
             vfs_mkdir("/dev/shm", 0777);
-        int r = vfs_mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=256M");
-        if (r == 0)
-            kprintf(0, "[vfs] tmpfs mounted on /dev/shm\n\r");
+        vfs_mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=256M");
     }
     /* С этого момента диски могут появляться/исчезать в рантайме
        (USB hotplug, PCI rescan): VFS подхватывает их через notify. */
