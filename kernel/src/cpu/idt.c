@@ -91,6 +91,23 @@ void exception_handler(struct interrupt_frame *f) {
                          (unsigned long long)f->rip,
                          (unsigned long long)cr2,
                          (unsigned long long)f->error_code);
+            /* ВРЕМЕННАЯ диагностика: байты по rip как видит CPU и как видит
+             * программный обход таблиц процесса. */
+            {
+                uint64_t cpu_b = 0, sw_b = 0;
+                uint64_t cr3_now = 0;
+                __asm__ volatile("mov %%cr3, %0" : "=r"(cr3_now));
+                memcpy(&cpu_b, (const void *)(uintptr_t)f->rip, 8);
+                void *k = process_kva(cur->process, f->rip);
+                if (k)
+                    memcpy(&sw_b, k, 8);
+                klog_loginfo("[fault-diag] rip=0x%llx cpu=0x%llx sw=0x%llx cr3=0x%llx pml4_phys=0x%llx\n\r",
+                             (unsigned long long)f->rip,
+                             (unsigned long long)cpu_b,
+                             (unsigned long long)sw_b,
+                             (unsigned long long)cr3_now,
+                             (unsigned long long)cur->process->pml4_phys);
+            }
             process_exit(cur->process, 139);
             /* Не возвращаемся в разбор исключения: поток мёртв, переключение
                сделает заглушка прерывания по g_switch_rsp. */
