@@ -2,6 +2,7 @@
  * Используется узлом /dev/battery. Значения ACPI 0xFFFFFFFF означают "неизвестно". */
 
 #include <services/battery.h>
+#include <fs/vfs_virt.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include <uacpi/namespace.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 #define BAT_UNKNOWN 0xFFFFFFFFULL
 
@@ -166,4 +168,85 @@ char *battery_snapshot(size_t *len_out)
     if (len_out)
         *len_out = len;
     return buf;
+}
+
+/* ---------- /sys/class/power_supply ---------- */
+
+struct bat_attr {
+    const char *file;
+    const char *key; /* суффикс POWER_SUPPLY_<key> из battery_snapshot */
+};
+
+static const struct bat_attr s_bat_attrs[] = {
+    { "type", "TYPE" },
+    { "present", "PRESENT" },
+    { "status", "STATUS" },
+    { "capacity", "CAPACITY" },
+    { "energy_now", "ENERGY_NOW" },
+    { "energy_full", "ENERGY_FULL" },
+    { "energy_full_design", "ENERGY_FULL_DESIGN" },
+    { "charge_now", "CHARGE_NOW" },
+    { "charge_full", "CHARGE_FULL" },
+    { "charge_full_design", "CHARGE_FULL_DESIGN" },
+    { "power_now", "POWER_NOW" },
+    { "current_now", "CURRENT_NOW" },
+    { "voltage_now", "VOLTAGE_NOW" },
+    { "name", "NAME" },
+};
+
+/* Значение атрибута берём из того же снимка, что и /dev/battery. */
+static void gen_bat_attr(struct vfs_virt_out *o, void *ctx)
+{
+    const struct bat_attr *a = (const struct bat_attr *)ctx;
+    char pfx[64];
+    size_t len = 0;
+    char *snap;
+    const char *p, *v;
+    snprintf(pfx, sizeof(pfx), "POWER_SUPPLY_%s=", a->key);
+    snap = battery_snapshot(&len);
+    if (!snap)
+        return;
+    p = strstr(snap, pfx);
+    if (p) {
+        size_t vl = 0;
+        v = p + strlen(pfx);
+        while (v[vl] && v[vl] != '\n')
+            vl++;
+        vfs_virt_write(o, v, vl);
+        vfs_virt_puts(o, "\n");
+    }
+    free(snap);
+}
+
+static uacpi_iteration_decision ac_found_cb(void *user, uacpi_namespace_node *node,
+                                            uacpi_u32 depth)
+{
+    int *state = (int *)user;
+    uacpi_u64 online = 0;
+    (void)depth;
+    if (uacpi_eval_integer(node, "_PSR", NULL, &online) == UACPI_STATUS_OK) {
+        *state = online ? 1 : 2;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void gen_ac_online(struct vfs_virt_out *o, void *ctx)
+{
+    static const char *const ac_hids[] = { "ACPI0003", NULL };
+    int state = 0;
+    (void)ctx;
+    uacpi_find_devices_at(uacpi_namespace_root(), ac_hids, ac_found_cb, &state);
+    if (state)
+        vfs_virt_printf(o, "%d\n", state == 1 ? 1 : 0);
+}
+
+void battery_sysfs_register(void)
+{
+    char path[96];
+    for (size_t i = 0; i < sizeof(s_bat_attrs) / sizeof(s_bat_attrs[0]); i++) {
+        snprintf(path, sizeof(path), "class/power_supply/BAT0/%s", s_bat_attrs[i].file);
+        vfs_virt_file(VIRT_FS_SYS, path, gen_bat_attr, (void *)&s_bat_attrs[i]);
+    }
+    vfs_virt_file(VIRT_FS_SYS, "class/power_supply/AC/online", gen_ac_online, NULL);
 }
