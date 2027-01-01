@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read (and if necessary repair) the ESP GUIDs of a GPT disk image.
 
-Partition 1 is the ESP whose GUIDs limine.conf / the kernel root
-resolution need; other entries (e.g. the EF02 BIOS boot partition)
-are left alone apart from the entries CRC recomputation.
+The partition whose GUID limine.conf / the kernel root resolution
+need is the root ext4 partition (GPT entry number, default 3); other
+entries are left alone apart from the entries CRC recomputation.
 
 Prints DISK_GUID=... and PART_GUID=... lines for shell `eval`.
 A GUID can still be all-zero inside a syntactically valid GPT (broken
@@ -14,7 +14,7 @@ If a GUID is zero,
 a fresh one is generated and written back with corrected GPT CRCs
 (header CRC32 and partition-array CRC32), so the image stays valid.
 
-Usage: gpt_guids.py IMAGE
+Usage: gpt_guids.py IMAGE [PARTNUM]
 """
 
 import os
@@ -27,10 +27,14 @@ ZERO = uuid.UUID(int=0)
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: gpt_guids.py IMAGE", file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("usage: gpt_guids.py IMAGE [PARTNUM]", file=sys.stderr)
         return 2
     path = sys.argv[1]
+    partnum = int(sys.argv[2]) if len(sys.argv) == 3 else 3
+    if partnum < 1:
+        print("PARTNUM must be >= 1", file=sys.stderr)
+        return 2
     with open(path, "r+b") as f:
         f.seek(512)
         hdr = bytearray(f.read(512))
@@ -48,7 +52,11 @@ def main():
         if len(ent) < 32:
             print("GPT entry array truncated", file=sys.stderr)
             return 1
-        part_guid = uuid.UUID(bytes_le=bytes(ent[16:32]))
+        pofs = (partnum - 1) * entry_size
+        if pofs + 32 > len(ent):
+            print("partition entry out of range", file=sys.stderr)
+            return 1
+        part_guid = uuid.UUID(bytes_le=bytes(ent[pofs + 16:pofs + 32]))
 
         changed = False
         if disk_guid == ZERO:
@@ -57,7 +65,7 @@ def main():
             changed = True
         if part_guid == ZERO:
             part_guid = uuid.uuid4()
-            ent[16:32] = part_guid.bytes_le
+            ent[pofs + 16:pofs + 32] = part_guid.bytes_le
             changed = True
 
         if changed:

@@ -46,10 +46,21 @@ override HDD_PART_OFFSET := $(shell echo $$(( $(HDD_PART_START) * 512 )))
 # (gsp-570.144.bin alone is around a hundred megabytes).
 IMG_SIZE := 512
 
+# Размер ESP (FAT) в MiB: загрузчик, ядро, EFI и файлы для limine-модулей.
+# Всё остальное место занимает корневой раздел ext4 (GPT 3).
+ESP_SIZE := 256
+
 override IMG_PART_START := $(HDD_CYLINDER_SECTORS)
-override IMG_PART_SECTORS := $(shell echo $$(( ($(IMG_SIZE) - 2) * $(HDD_CYLINDER_SECTORS) )))
+override IMG_PART_SECTORS := $(shell echo $$(( $(ESP_SIZE) * $(HDD_CYLINDER_SECTORS) )))
 override IMG_PART_END := $(shell echo $$(( $(IMG_PART_START) + $(IMG_PART_SECTORS) - 1 )))
 override IMG_PART_OFFSET := $(shell echo $$(( $(IMG_PART_START) * 512 )))
+
+# Корневой раздел ext4 (GPT 3, тип Linux filesystem): всё после ESP до конца
+# области разделов (последний цилиндр остаётся под backup GPT).
+override ROOT_PART_START := $(shell echo $$(( $(IMG_PART_END) + 1 )))
+override ROOT_PART_SECTORS := $(shell echo $$(( ($(IMG_SIZE) - 2) * $(HDD_CYLINDER_SECTORS) - $(IMG_PART_SECTORS) )))
+override ROOT_PART_END := $(shell echo $$(( $(ROOT_PART_START) + $(ROOT_PART_SECTORS) - 1 )))
+override ROOT_PART_OFFSET := $(shell echo $$(( $(ROOT_PART_START) * 512 )))
 
 # Toolchain for building the 'limine' executable for the host.
 HOST_CC := cc
@@ -187,7 +198,7 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 $(IMAGE_NAME).img: limine-binary/limine kernel
 	rm -f $(IMAGE_NAME).img
 	dd if=/dev/zero bs=1024k count=0 seek=$(IMG_SIZE) of=$(IMAGE_NAME).img
-	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -a 1 -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -n 2:$(BIOSBOOT_PART_START):$(BIOSBOOT_PART_END) -t 2:ef02
+	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).img -a 1 -n 1:$(IMG_PART_START):$(IMG_PART_END) -t 1:ef00 -n 2:$(BIOSBOOT_PART_START):$(BIOSBOOT_PART_END) -t 2:ef02 -n 3:$(ROOT_PART_START):$(ROOT_PART_END) -t 3:8300 -c 3:ultraroot
 	./limine-binary/limine bios-install $(IMAGE_NAME).img
 	mformat -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) -T $(IMG_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
 	mmd -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
@@ -197,6 +208,11 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) bootimage/* ::/; fi
 	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/* ::/; fi
+	PATH=$$PATH:/usr/sbin:/sbin command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 не найден: нужен e2fsprogs"; exit 1; }
+	STG=$$(mktemp -d); trap "rm -rf $$STG $(IMAGE_NAME).root.ext4" EXIT; \
+	cp -a osdata/. $$STG/ && { [ ! -d bootimage ] || cp -a bootimage/. $$STG/; } && \
+	PATH=$$PATH:/usr/sbin:/sbin mkfs.ext4 -q -F -L ultraroot -O ^metadata_csum,^64bit -E root_owner=0:0 -d $$STG $(IMAGE_NAME).root.ext4 $$(( $(ROOT_PART_SECTORS) / 2 ))k && \
+	dd if=$(IMAGE_NAME).root.ext4 of=$(IMAGE_NAME).img bs=512 seek=$(ROOT_PART_START) conv=notrunc status=none
 
 # make write_image /dev/sdX   (или: make write_image DEV=/dev/sdX)
 # Записывает $(IMAGE_NAME).img на блочное устройство. Перед записью в
@@ -217,15 +233,15 @@ write_image: $(IMAGE_NAME).img
 	@GUIDRE='[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'; \
 	ZEROGUID='00000000-0000-0000-0000-000000000000'; \
 	DISK_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk --print-guid $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | head -1); \
-	PART_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | tail -1); \
+	PART_GUID=$$(PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 3 $(IMAGE_NAME).img 2>/dev/null | grep -Eo "$$GUIDRE" | tail -1); \
 	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
 		echo "write_image: sgdisk GUIDs missing/zero, trying python3 GPT parse (repairs zero GUIDs in the image)"; \
-		eval $$(python3 scripts/gpt_guids.py $(IMAGE_NAME).img); \
+		eval $$(python3 scripts/gpt_guids.py $(IMAGE_NAME).img 3); \
 	fi; \
 	if [ -z "$$DISK_GUID" ] || [ -z "$$PART_GUID" ] || [ "$$DISK_GUID" = "$$ZEROGUID" ] || [ "$$PART_GUID" = "$$ZEROGUID" ]; then \
 		echo "write_image: cannot read GPT GUIDs from $(IMAGE_NAME).img; sgdisk raw output:"; \
 		PATH=$$PATH:/usr/sbin:/sbin sgdisk --print-guid $(IMAGE_NAME).img; \
-		PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 1 $(IMAGE_NAME).img; \
+		PATH=$$PATH:/usr/sbin:/sbin sgdisk -i 3 $(IMAGE_NAME).img; \
 		exit 1; \
 	fi; \
 	echo "write_image: disk GUID=$$DISK_GUID part GUID=$$PART_GUID"; \
