@@ -190,9 +190,9 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) bootimage/* ::/; fi
 	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) osdata/* ::/; fi
 
-# Default disk image: same ESP layout as .hdd, plus bootimage/ and osdata/
-# copied onto the FAT partition. bootimage/ carries the Limine modules from
-# limine.conf (bootlogo.bmp, Drivers/serial.ko) at the ESP root; osdata/
+# Default disk image: ESP (FAT) + root ext4. bootimage/ is copied onto the
+# ESP root and carries the Limine modules from limine.conf (bootlogo.bmp,
+# Drivers/serial.ko). osdata/ goes to the root ext4 partition (GPT 3) and
 # carries the runtime payload (NVIDIA GSP firmware, userland, ...) loaded
 # at runtime through VFS; neither is built into the kernel.
 $(IMAGE_NAME).img: limine-binary/limine kernel
@@ -207,10 +207,9 @@ $(IMAGE_NAME).img: limine-binary/limine kernel
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTX64.EFI ::/EFI/BOOT
 	mcopy -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) limine-binary/BOOTIA32.EFI ::/EFI/BOOT
 	if [ -n "$$(ls -A bootimage 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) bootimage/* ::/; fi
-	if [ -n "$$(ls -A osdata 2>/dev/null)" ]; then mcopy -s -i $(IMAGE_NAME).img@@$(IMG_PART_OFFSET) osdata/* ::/; fi
 	PATH=$$PATH:/usr/sbin:/sbin command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 не найден: нужен e2fsprogs"; exit 1; }
 	STG=$$(mktemp -d); trap "rm -rf $$STG $(IMAGE_NAME).root.ext4" EXIT; \
-	cp -a osdata/. $$STG/ && { [ ! -d bootimage ] || cp -a bootimage/. $$STG/; } && \
+	cp -a osdata/. $$STG/ && \
 	PATH=$$PATH:/usr/sbin:/sbin mkfs.ext4 -q -F -L ultraroot -O ^metadata_csum,^64bit -E root_owner=0:0 -d $$STG $(IMAGE_NAME).root.ext4 $$(( $(ROOT_PART_SECTORS) / 2 ))k && \
 	dd if=$(IMAGE_NAME).root.ext4 of=$(IMAGE_NAME).img bs=512 seek=$(ROOT_PART_START) conv=notrunc status=none
 
