@@ -768,6 +768,13 @@ static int vfs_mount_impl(const char *source, const char *target,
         for (struct vfs_fs_type *type = s_fs_list; type && !done; type = type->next) {
             if (!strcmp(type->name, "devfs"))
                 continue;
+            /* Автоопределение по блочному устройству не выбирает виртуальные
+             * ФС: sysfs/proc игнорируют источник и всегда "монтируются", из-за
+             * этого неудачный ext4 на / превращался в sysfs на /. */
+            if (source && strncmp(source, "/dev/", 5) == 0 &&
+                (!strcmp(type->name, "proc") || !strcmp(type->name, "sysfs") ||
+                 !strcmp(type->name, "tmpfs") || !strcmp(type->name, "ramfs")))
+                continue;
             struct walk_state wcopy = ws;
             err = do_mount_fs(type, source, tbuf, td, &wcopy, flags, options, &mnt);
             if (!err)
@@ -1814,8 +1821,11 @@ static void automount_disk(disk_t *disk)
             }
             int r = -ENODEV;
             struct vfs_mount *rmnt = NULL;
-            if (hint)
+            if (hint) {
                 r = vfs_mount_impl(src, tgt, hint, 0, NULL, &rmnt);
+                if (r != 0 && is_root)
+                    kprintf(0, "[vfs] корень %s (%s): ошибка %d\n\r", src, hint, r);
+            }
             if (r != 0)
                 r = vfs_mount_impl(src, tgt, NULL, 0, NULL, &rmnt);
             if (r != 0 && is_root) {
