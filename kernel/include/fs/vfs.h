@@ -246,12 +246,14 @@ extern struct vfs_fs_type vfs_fs_ext4_type;
 extern struct vfs_fs_type vfs_fs_fat_type;
 extern struct vfs_fs_type vfs_fs_tmpfs_type;
 extern struct vfs_fs_type vfs_fs_ramfs_type;
+extern struct vfs_fs_type vfs_fs_proc_type;
 
 typedef void (*vfs_mount_cb_t)(const char *source, const char *target,
                                const char *fstype, uint32_t flags, void *ctx);
 
 void vfs_init(void);
 int vfs_register_fs(struct vfs_fs_type *type);
+void vfs_fs_type_foreach(void (*cb)(const char *name, void *ctx), void *ctx);
 int vfs_mount(const char *source, const char *target, const char *fstype,
               uint32_t flags, const char *options);
 int vfs_umount(const char *target);

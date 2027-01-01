@@ -7,6 +7,7 @@
 #include <scheduler/scheduler.h>
 #include <services/inoutservice.h>
 #include <services/netservice.h>
+#include <services/battery.h>
 #include <gfx/wm.h>
 #include <stb.h>
 
@@ -23,7 +24,8 @@ enum vfsdev_kind {
     KIND_BLOCK,
     KIND_INPUT,
     KIND_NET,
-    KIND_WINDOW
+    KIND_WINDOW,
+    KIND_BATTERY
 };
 
 struct vfsdev_node {
@@ -244,6 +246,7 @@ static const struct file_operations devfs_block_fops;
 static const struct file_operations devfs_input_fops;
 static const struct file_operations devfs_net_fops;
 static const struct file_operations devfs_window_fops;
+static const struct file_operations devfs_battery_fops;
 
 static const struct file_operations *node_fops(struct vfsdev_node *node)
 {
@@ -268,6 +271,8 @@ static const struct file_operations *node_fops(struct vfsdev_node *node)
         return &devfs_net_fops;
     case KIND_WINDOW:
         return &devfs_window_fops;
+    case KIND_BATTERY:
+        return &devfs_battery_fops;
     default:
         return &devfs_char_fops;
     }
@@ -839,6 +844,62 @@ static const struct file_operations devfs_console_fops = {
     .write = devfs_console_write,
 };
 
+/* /dev/battery: снимок состояния батареи при open (формат KEY=value). */
+struct devfs_battery_file {
+    char *buf;
+    size_t len;
+};
+
+static int devfs_battery_open(struct vfs_inode *inode, struct vfs_file *file)
+{
+    struct devfs_battery_file *bf;
+    (void)inode;
+    bf = (struct devfs_battery_file *)calloc(1, sizeof(*bf));
+    if (!bf)
+        return -ENOMEM;
+    bf->buf = battery_snapshot(&bf->len);
+    if (!bf->buf) {
+        free(bf);
+        return -ENOMEM;
+    }
+    file->f_private = bf;
+    return 0;
+}
+
+static int devfs_battery_release(struct vfs_file *file)
+{
+    struct devfs_battery_file *bf = (struct devfs_battery_file *)file->f_private;
+    if (bf) {
+        free(bf->buf);
+        free(bf);
+        file->f_private = NULL;
+    }
+    return 0;
+}
+
+static ssize_t devfs_battery_read(struct vfs_file *file, void *buf, size_t count)
+{
+    struct devfs_battery_file *bf = (struct devfs_battery_file *)file->f_private;
+    size_t n;
+    if (!bf)
+        return -EIO;
+    if (file->f_pos >= bf->len)
+        return 0;
+    n = bf->len - (size_t)file->f_pos;
+    if (n > count)
+        n = count;
+    memcpy(buf, bf->buf + file->f_pos, n);
+    file->f_pos += n;
+    return (ssize_t)n;
+}
+
+static const struct file_operations devfs_battery_fops = {
+    .open = devfs_battery_open,
+    .release = devfs_battery_release,
+    .read = devfs_battery_read,
+    .write = devfs_null_write,
+};
+
 static const struct file_operations devfs_char_fops = {
     .read = devfs_null_read,
     .write = devfs_null_write,
@@ -942,6 +1003,9 @@ static int devfs_mount_fn(struct vfs_mount *mnt, const char *source,
     if (n)
         node_attach(s_dev_node, n);
     n = node_new("window", KIND_WINDOW, 0666);
+    if (n)
+        node_attach(s_dev_node, n);
+    n = node_new("battery", KIND_BATTERY, 0444);
     if (n)
         node_attach(s_dev_node, n);
     s_input_node = node_new("input", KIND_DIR, 0755);
