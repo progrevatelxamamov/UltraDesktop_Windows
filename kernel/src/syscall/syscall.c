@@ -13,6 +13,18 @@
 
 extern void syscall_entry_asm(void);
 
+/* struct rusage: ru_utime/ru_stime (timeval) и 14 нулевых полей. */
+static int fill_rusage(struct process *p, uint64_t addr, uint64_t cpu_ns)
+{
+    if (!addr)
+        return 0;
+    int64_t ru[18];
+    memset(ru, 0, sizeof(ru));
+    ru[0] = (int64_t)(cpu_ns / 1000000000ULL);
+    ru[1] = (int64_t)((cpu_ns % 1000000000ULL) / 1000ULL);
+    return sys_copy_to_user(p, (void *)(uintptr_t)addr, ru, sizeof(ru)) ? -EFAULT : 0;
+}
+
 static void yield_cpu(void)
 {
     __asm__ volatile("sti");
@@ -975,14 +987,20 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         for (;;) {
             int code = 0, sig = 0, stopsig = 0;
-            uint64_t cpid = 0;
-            int r = process_child_wait_ex(p, (uint64_t)(int64_t)a1, (int)a3,
-                                          &code, &cpid, &sig, &stopsig);
+            uint64_t cpid = 0, cpu_ns = 0;
+            int r = process_child_wait_full(p, (uint64_t)(int64_t)a1, (int)a3,
+                                            &code, &cpid, &sig, &stopsig,
+                                            &cpu_ns);
             if (r < 0) {
                 ret = r;
                 break;
             }
             if (r == 1 || r == 2) {
+                int rr = fill_rusage(p, a4, cpu_ns);
+                if (rr) {
+                    ret = rr;
+                    break;
+                }
                 int status = (r == 2) ? ((stopsig << 8) | 0x7f)
                                       : (sig ? sig : ((code & 0xff) << 8));
                 if (a2) {
@@ -1007,7 +1025,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         break;
     }
     case SYS_waitid: {
-        /* waitid(idtype, id, infop, options, rusage): rusage не заполняется. */
+        /* waitid(idtype, id, infop, options, rusage). */
         if (!p) {
             ret = -ECHILD;
             break;
@@ -1021,10 +1039,6 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         if (!(wopts & (WI_EXITED | WI_STOPPED | WI_CONTINUED)) ||
             (wopts & ~(WI_NOHANG | WI_STOPPED | WI_EXITED | WI_CONTINUED |
                        WI_NOWAIT))) {
-            ret = -EINVAL;
-            break;
-        }
-        if (wopts & WI_NOWAIT) { /* не поддержано: ребёнок бы не остался */
             ret = -EINVAL;
             break;
         }
@@ -1045,9 +1059,11 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         for (;;) {
             int code = 0, sig = 0, stopsig = 0;
-            uint64_t cpid = 0;
-            int r = process_child_wait_ex(p, wpid, wopts & (WI_NOHANG | WI_STOPPED),
-                                          &code, &cpid, &sig, &stopsig);
+            uint64_t cpid = 0, cpu_ns = 0;
+            int popts = (wopts & (WI_NOHANG | WI_STOPPED)) |
+                        ((wopts & WI_NOWAIT) ? PROCESS_WAIT_NOWAIT : 0);
+            int r = process_child_wait_full(p, wpid, popts, &code, &cpid, &sig,
+                                            &stopsig, &cpu_ns);
             if (r < 0) {
                 ret = r;
                 break;
@@ -1089,8 +1105,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
             si[2] = si_code;
             si[4] = (int32_t)cpid;
             si[6] = si_status;
-            ret = 0;
-            if (winfop) {
+            ret = fill_rusage(p, a5, cpu_ns);
+            if (ret == 0 && winfop) {
                 int cr = sys_copy_to_user(p, (void *)(uintptr_t)winfop, info,
                                           sizeof(info));
                 if (cr != 0)
