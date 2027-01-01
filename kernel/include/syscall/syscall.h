@@ -208,6 +208,14 @@ struct syscall_regs {
 #define SYS_sysinfo         99
 #define SYS_times           100
 #define SYS_getppid         110
+#define SYS_readahead       187
+#define SYS_preadv          295
+#define SYS_pwritev         296
+#define SYS_preadv2         327
+#define SYS_pwritev2        328
+#define SYS_close_range     436
+#define SYS_openat2         437
+#define SYS_faccessat2      439
 #define SYS_geteuid         107
 #define SYS_getegid         108
 #define SYS_sync            162

@@ -1634,6 +1634,99 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, si, sizeof(si)) ? -EFAULT : 0;
         break;
     }
+    case SYS_readahead:
+        /* Подсказка ядру: данные не кешируем, просто проверяем fd. */
+        ret = p ? (process_fd_get(p, (int)a1) ? 0 : -EBADF) : -EBADF;
+        break;
+    case SYS_preadv:
+    case SYS_pwritev:
+    case SYS_preadv2:
+    case SYS_pwritev2: {
+        /* pos_l (a4) и pos_h (a5) склеиваются в 64-битное смещение. -1 = текущая позиция. */
+        int64_t pos = (int64_t)(((uint64_t)(uint32_t)a4) | (((uint64_t)(uint32_t)a5) << 32));
+        int is_write = (nr == SYS_pwritev || nr == SYS_pwritev2);
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        if (pos < -1) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = sys_readv(p, a1, a2, a3, is_write, pos);
+        break;
+    }
+    case SYS_close_range: {
+        /* close_range(first, last, flags): CLOSE_RANGE_UNSHARE=2, CLOSE_RANGE_CLOEXEC=4 */
+        uint32_t first = (uint32_t)a1;
+        uint32_t last = (uint32_t)a2;
+        unsigned fl = (unsigned)a3;
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        if (fl & ~(2u | 4u)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (first > last) {
+            ret = -EINVAL;
+            break;
+        }
+        if (last >= PROCESS_MAX_FDS)
+            last = PROCESS_MAX_FDS - 1;
+        for (uint32_t i = first; i <= last && i < PROCESS_MAX_FDS; i++) {
+            if (!process_fd_get(p, (int)i))
+                continue;
+            if (fl & 4u)
+                p->fd_cloexec[i] = 1;
+            else
+                process_fd_close(p, (int)i);
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_openat2: {
+        /* openat2(dirfd, path, struct open_how *how, size): {flags, mode, resolve} */
+        struct {
+            uint64_t flags;
+            uint64_t mode;
+            uint64_t resolve;
+        } how;
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        if (a4 < sizeof(how)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (sys_copy_from_user(p, &how, (const void *)(uintptr_t)a3, sizeof(how)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        /* RESOLVE_* (ограничения обхода путей) не реализованы: отказываем явно. */
+        if (how.resolve) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = sys_openat(p, a1, a2, how.flags, how.mode);
+        break;
+    }
+    case SYS_faccessat2: {
+        /* faccessat2(dirfd, path, mode, flags): AT_EACCESS (0x200) принимаем как no-op. */
+        const uint64_t allowed = 0x100ULL | 0x200ULL | 0x1000ULL;
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        if (a4 & ~allowed) {
+            ret = -EINVAL;
+            break;
+        }
+        ret = sys_at_common(p, SYS_faccessat, a1, a2, a3, a4 & ~0x200ULL, a5, a6);
+        break;
+    }
     case SYS_socket:
         ret = p ? sys_socket(p, a1, a2, a3) : -EBADF;
         break;
