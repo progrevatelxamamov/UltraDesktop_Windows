@@ -141,6 +141,7 @@ struct process {
     uint64_t pml4_phys;
     struct page_table *pml4;
     struct open_file_desc **fds;
+    uint8_t *fd_cloexec;               /* FD_CLOEXEC для каждого fd (не на OFD) */
     char cwd[PROCESS_PATH_MAX];
     char exepath[PROCESS_PATH_MAX];
     int exit_code;
