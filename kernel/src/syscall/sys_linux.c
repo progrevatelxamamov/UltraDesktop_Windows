@@ -15,6 +15,8 @@
 #include <errno.h>
 #include <klog.h>
 #include <lwip/sockets.h>
+#include <scheduler/scheduler.h>
+#include <services/globaltimeservice.h>
 
 extern int ud_lwip_errno(void);
 
@@ -2541,6 +2543,85 @@ int64_t sys_getrandom(struct process *p, uint64_t buf, uint64_t len,
                              (size_t)chunk) != 0)
             return done ? (int64_t)done : -EFAULT;
         done += chunk;
+    }
+    return (int64_t)done;
+}
+
+/* sendmmsg/recvmmsg: массив struct mmsghdr (msghdr + u32 msg_len, 64 байта). */
+struct linux_mmsghdr {
+    struct linux_msghdr msg_hdr;
+    uint32_t msg_len;
+    uint32_t pad;
+};
+_Static_assert(sizeof(struct linux_mmsghdr) == 64, "mmsghdr: 64 байта");
+
+#define LMMSG_MAX_VLEN  1024u    /* UIO_MAXIOV */
+#define LMSG_WAITFORONE 0x10000
+
+int64_t sys_sendmmsg(struct process *p, uint64_t fd, uint64_t vec,
+                     uint64_t vlen, uint64_t flags)
+{
+    if (vlen > LMMSG_MAX_VLEN)
+        vlen = LMMSG_MAX_VLEN;
+    uint32_t done = 0;
+    for (uint64_t i = 0; i < vlen; i++) {
+        uint64_t addr = vec + i * sizeof(struct linux_mmsghdr);
+        int64_t n = sys_sendmsg(p, fd, addr, flags);
+        if (n < 0)
+            return done ? (int64_t)done : n;
+        uint32_t len = (uint32_t)n;
+        if (sys_copy_to_user(p, (void *)(uintptr_t)(addr + offsetof(struct linux_mmsghdr, msg_len)),
+                             &len, sizeof(len)) != 0)
+            return done ? (int64_t)done : -EFAULT;
+        done++;
+    }
+    return (int64_t)done;
+}
+
+int64_t sys_recvmmsg(struct process *p, uint64_t fd, uint64_t vec,
+                     uint64_t vlen, uint64_t flags, uint64_t timeout)
+{
+    if (vlen > LMMSG_MAX_VLEN)
+        vlen = LMMSG_MAX_VLEN;
+    bool has_timeout = false;
+    uint64_t deadline = 0;
+    if (timeout) {
+        int64_t ts[2]; /* struct timespec: sec, nsec */
+        if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)timeout,
+                               sizeof(ts)) != 0)
+            return -EFAULT;
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL)
+            return -EINVAL;
+        deadline = time_get_uptime_ns() + (uint64_t)ts[0] * 1000000000ULL +
+                   (uint64_t)ts[1];
+        has_timeout = true;
+    }
+    uint32_t done = 0;
+    for (uint64_t i = 0; i < vlen; i++) {
+        uint64_t addr = vec + i * sizeof(struct linux_mmsghdr);
+        uint64_t f = flags;
+        /* MSG_WAITFORONE: первое сообщение ждём, остальные без ожидания. */
+        if (done > 0 && (flags & LMSG_WAITFORONE))
+            f |= LMSG_DONTWAIT;
+        int64_t n;
+        for (;;) {
+            /* С таймаутом опрашиваем без блокировки, иначе ядро бы заблокировалось. */
+            n = sys_recvmsg(p, fd, addr, has_timeout ? (f | LMSG_DONTWAIT) : f);
+            if (n != -EAGAIN || !has_timeout || (f & LMSG_DONTWAIT))
+                break;
+            if (time_get_uptime_ns() >= deadline)
+                break;
+            sched_yield();
+        }
+        if (n < 0)
+            return done ? (int64_t)done : n;
+        uint32_t len = (uint32_t)n;
+        if (sys_copy_to_user(p, (void *)(uintptr_t)(addr + offsetof(struct linux_mmsghdr, msg_len)),
+                             &len, sizeof(len)) != 0)
+            return done ? (int64_t)done : -EFAULT;
+        done++;
+        if (has_timeout && time_get_uptime_ns() >= deadline)
+            break;
     }
     return (int64_t)done;
 }
