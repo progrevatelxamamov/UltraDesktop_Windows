@@ -1284,12 +1284,46 @@ int64_t sys_poll(struct process *p, uint64_t fds_addr, uint64_t nfds,
     }
 }
 
-int64_t sys_ppoll(struct process *p, uint64_t fds, uint64_t nfds,
-                  uint64_t ts_addr, uint64_t sigmask, uint64_t sigsetsize)
+/* Подмена маски сигналов потока на время ожидания (ppoll/pselect6).
+   SIGKILL и SIGSTOP блокировать нельзя. */
+struct sigmask_swap {
+    bool active;
+    uint64_t old;
+};
+
+static int sigmask_swap_begin(struct process *p, uint64_t set_addr,
+                              struct sigmask_swap *sw)
+{
+    sw->active = false;
+    if (!set_addr)
+        return 0;
+    thread_t *ct = sched_get_current();
+    if (!ct)
+        return 0;
+    uint64_t nm;
+    if (sys_copy_from_user(p, &nm, (const void *)(uintptr_t)set_addr, 8) != 0)
+        return -EFAULT;
+    nm &= ~((1ULL << 8) | (1ULL << 18)); /* SIGKILL=9, SIGSTOP=19 */
+    sw->old = ct->sig_blocked;
+    ct->sig_blocked = nm;
+    sw->active = true;
+    return 0;
+}
+
+static void sigmask_swap_end(struct sigmask_swap *sw)
+{
+    if (!sw->active)
+        return;
+    thread_t *ct = sched_get_current();
+    if (ct)
+        ct->sig_blocked = sw->old;
+    sw->active = false;
+}
+
+static int64_t ppoll_common(struct process *p, uint64_t fds, uint64_t nfds,
+                             uint64_t ts_addr)
 {
     int64_t ms = -1;
-    (void)sigmask;
-    (void)sigsetsize;
     if (ts_addr) {
         int64_t ts[2];
         if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)ts_addr,
@@ -1298,6 +1332,19 @@ int64_t sys_ppoll(struct process *p, uint64_t fds, uint64_t nfds,
         ms = ts[0] * 1000 + ts[1] / 1000000;
     }
     return sys_poll(p, fds, nfds, (uint64_t)ms);
+}
+
+int64_t sys_ppoll(struct process *p, uint64_t fds, uint64_t nfds,
+                  uint64_t ts_addr, uint64_t sigmask, uint64_t sigsetsize)
+{
+    (void)sigsetsize; /* Linux передаёт 8 байт маски */
+    struct sigmask_swap sw;
+    int r = sigmask_swap_begin(p, sigmask, &sw);
+    if (r)
+        return r;
+    int64_t res = ppoll_common(p, fds, nfds, ts_addr);
+    sigmask_swap_end(&sw);
+    return res;
 }
 
 /* select: Linux fd_set - битовая маска на 1024 fd. */
@@ -1321,12 +1368,11 @@ static int64_t select_loop(struct process *p, const uint64_t *in_r,
                            uint64_t exceptfds, uint64_t tv_addr, int *fds,
                            short *ev, short *revs);
 
-int64_t sys_select(struct process *p, uint64_t nfds, uint64_t readfds,
-                   uint64_t writefds, uint64_t exceptfds, uint64_t tv_addr)
+static int64_t select_common(struct process *p, uint64_t nfds, uint64_t readfds,
+                             uint64_t writefds, uint64_t exceptfds,
+                             uint64_t tv_addr, int64_t timeout_ms)
 {
     uint64_t in_r[SEL_WORDS], in_w[SEL_WORDS], in_e[SEL_WORDS];
-    int64_t timeout_ms = -1;
-    int64_t tv0[2] = {0, 0};
     uint64_t dl;
     int nfd;
     if (nfds > SEL_MAX_FDS)
@@ -1350,12 +1396,6 @@ int64_t sys_select(struct process *p, uint64_t nfds, uint64_t readfds,
                                sizeof(in_e)) != 0)
             return -EFAULT;
     }
-    if (tv_addr) {
-        if (sys_copy_from_user(p, tv0, (const void *)(uintptr_t)tv_addr,
-                               16) != 0)
-            return -EFAULT;
-        timeout_ms = tv0[0] * 1000 + tv0[1] / 1000;
-    }
     dl = deadline_after_ms(timeout_ms);
     {
         /* Кучи, не стек: кернельный стек потока всего 16 КБ. */
@@ -1377,6 +1417,50 @@ int64_t sys_select(struct process *p, uint64_t nfds, uint64_t readfds,
         free(revs);
         return result;
     }
+}
+
+int64_t sys_select(struct process *p, uint64_t nfds, uint64_t readfds,
+                   uint64_t writefds, uint64_t exceptfds, uint64_t tv_addr)
+{
+    int64_t timeout_ms = -1;
+    int64_t tv0[2] = {0, 0}; /* struct timeval: сек, мкс */
+    if (tv_addr) {
+        if (sys_copy_from_user(p, tv0, (const void *)(uintptr_t)tv_addr,
+                               16) != 0)
+            return -EFAULT;
+        timeout_ms = tv0[0] * 1000 + tv0[1] / 1000;
+    }
+    return select_common(p, nfds, readfds, writefds, exceptfds, tv_addr, timeout_ms);
+}
+
+/* pselect6: struct timespec (сек, нс) и маска {ptr, size} на время ожидания. */
+int64_t sys_pselect6(struct process *p, uint64_t nfds, uint64_t readfds,
+                     uint64_t writefds, uint64_t exceptfds, uint64_t ts_addr,
+                     uint64_t sigdesc)
+{
+    int64_t timeout_ms = -1;
+    int64_t ts[2] = {0, 0};
+    if (ts_addr) {
+        if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)ts_addr, 16) != 0)
+            return -EFAULT;
+        timeout_ms = ts[0] * 1000 + ts[1] / 1000000;
+    }
+    uint64_t desc[2] = {0, 0};
+    uint64_t mask_addr = 0;
+    if (sigdesc) {
+        if (sys_copy_from_user(p, desc, (const void *)(uintptr_t)sigdesc, 16) != 0)
+            return -EFAULT;
+        mask_addr = desc[0];
+        if (mask_addr && desc[1] != 8)
+            return -EINVAL;
+    }
+    struct sigmask_swap sw;
+    int r = sigmask_swap_begin(p, mask_addr, &sw);
+    if (r)
+        return r;
+    int64_t res = select_common(p, nfds, readfds, writefds, exceptfds, 0, timeout_ms);
+    sigmask_swap_end(&sw);
+    return res;
 }
 
 static int64_t select_loop(struct process *p, const uint64_t *in_r,

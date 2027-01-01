@@ -575,6 +575,15 @@ struct process *process_create(struct process *parent)
         free(p);
         return NULL;
     }
+    /* Лимиты по умолчанию (номера как в Linux x86_64). */
+    for (int r = 0; r < 16; r++) {
+        p->rlim_cur[r] = ~0ULL;
+        p->rlim_max[r] = ~0ULL;
+    }
+    p->rlim_cur[3] = 8ULL << 20;   /* RLIMIT_STACK */
+    p->rlim_cur[4] = 0;            /* RLIMIT_CORE */
+    p->rlim_cur[7] = PROCESS_MAX_FDS; /* RLIMIT_NOFILE */
+    p->rlim_max[7] = PROCESS_MAX_FDS;
     mm_fresh(p);
     if (!p->pml4) {
         free(p->fds);
@@ -1136,6 +1145,8 @@ int process_fork(struct process *parent, struct interrupt_frame *frame,
     child->entry = parent->entry;
     child->stack_top = parent->stack_top;
     memcpy(child->exepath, parent->exepath, sizeof(child->exepath));
+    memcpy(child->rlim_cur, parent->rlim_cur, sizeof(child->rlim_cur));
+    memcpy(child->rlim_max, parent->rlim_max, sizeof(child->rlim_max));
     if (parent->fds) {
         for (int i = 0; i < PROCESS_MAX_FDS; i++) {
             struct open_file_desc *ofd = parent->fds[i];
