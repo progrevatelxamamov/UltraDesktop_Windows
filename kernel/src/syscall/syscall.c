@@ -1006,6 +1006,132 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         break;
     }
+    case SYS_waitid: {
+        /* waitid(idtype, id, infop, options, rusage): rusage не заполняется. */
+        if (!p) {
+            ret = -ECHILD;
+            break;
+        }
+        const int wid_type = (int)a1;
+        const uint64_t wid = a2;
+        const uint64_t winfop = a3;
+        const int wopts = (int)a4;
+        const int WI_NOHANG = 0x1, WI_STOPPED = 0x2, WI_EXITED = 0x4,
+                  WI_CONTINUED = 0x8, WI_NOWAIT = 0x01000000;
+        if (!(wopts & (WI_EXITED | WI_STOPPED | WI_CONTINUED)) ||
+            (wopts & ~(WI_NOHANG | WI_STOPPED | WI_EXITED | WI_CONTINUED |
+                       WI_NOWAIT))) {
+            ret = -EINVAL;
+            break;
+        }
+        if (wopts & WI_NOWAIT) { /* не поддержано: ребёнок бы не остался */
+            ret = -EINVAL;
+            break;
+        }
+        uint64_t wpid;
+        if (wid_type == 0) { /* P_ALL */
+            wpid = (uint64_t)-1;
+        } else if (wid_type == 1) { /* P_PID */
+            if (wid == 0) {
+                ret = -ECHILD;
+                break;
+            }
+            wpid = wid;
+        } else if (wid_type == 2) { /* P_PGID: 0 = группа вызывающего */
+            wpid = wid ? (uint64_t)-(int64_t)wid : 0;
+        } else {
+            ret = -EINVAL;
+            break;
+        }
+        for (;;) {
+            int code = 0, sig = 0, stopsig = 0;
+            uint64_t cpid = 0;
+            int r = process_child_wait_ex(p, wpid, wopts & (WI_NOHANG | WI_STOPPED),
+                                          &code, &cpid, &sig, &stopsig);
+            if (r < 0) {
+                ret = r;
+                break;
+            }
+            unsigned char info[128];
+            memset(info, 0, sizeof(info));
+            if (r == 0) { /* ничего не готово */
+                if (wopts & WI_NOHANG) {
+                    ret = 0;
+                    if (winfop) {
+                        int cr = sys_copy_to_user(p, (void *)(uintptr_t)winfop,
+                                                  info, sizeof(info));
+                        if (cr != 0)
+                            ret = -EFAULT;
+                    }
+                    break;
+                }
+                if (signal_interruptible(cur)) {
+                    ret = -EINTR;
+                    break;
+                }
+                yield_cpu();
+                continue;
+            }
+            /* si_signo, si_errno, si_code, si_pid, si_uid, si_status */
+            int32_t *si = (int32_t *)info;
+            int32_t si_code, si_status;
+            if (r == 2) { /* остановлен (CLD_STOPPED) */
+                si_code = 5;
+                si_status = stopsig;
+            } else if (sig) { /* убит сигналом (CLD_KILLED) */
+                si_code = 2;
+                si_status = sig;
+            } else { /* завершён (CLD_EXITED) */
+                si_code = 1;
+                si_status = code & 0xff;
+            }
+            si[0] = 17; /* SIGCHLD */
+            si[2] = si_code;
+            si[4] = (int32_t)cpid;
+            si[6] = si_status;
+            ret = 0;
+            if (winfop) {
+                int cr = sys_copy_to_user(p, (void *)(uintptr_t)winfop, info,
+                                          sizeof(info));
+                if (cr != 0)
+                    ret = -EFAULT;
+            }
+            break;
+        }
+        break;
+    }
+    case SYS_dup3: {
+        /* dup3(oldfd, newfd, flags): в отличие от dup2, oldfd == newfd -> EINVAL. */
+        if (!p) {
+            ret = -EBADF;
+            break;
+        }
+        const int d_old = (int)a1, d_new = (int)a2, d_flags = (int)a3;
+        if (d_old == d_new || (d_flags & ~O_CLOEXEC)) {
+            ret = -EINVAL;
+            break;
+        }
+        struct open_file_desc *src = process_fd_get(p, d_old);
+        int dr = process_fd_dup2(p, d_old, d_new);
+        if (dr >= 0 && (d_flags & O_CLOEXEC) && src)
+            src->flags |= OFD_CLOEXEC; /* как F_DUPFD_CLOEXEC: бит на OFD */
+        ret = dr;
+        break;
+    }
+    case SYS_fsync:
+    case SYS_fdatasync: {
+        struct open_file_desc *sfd = p ? process_fd_get(p, (int)a1) : NULL;
+        if (!sfd) {
+            ret = -EBADF;
+            break;
+        }
+        if (sfd->kind != OFD_KIND_VFS) { /* у pipe/сокета нет синхронизации */
+            ret = -EINVAL;
+            break;
+        }
+        ret = vfs_fsync(sfd->vfd);
+        break;
+    }
     case SYS_getpid:
         ret = p ? (int64_t)p->pid : 0;
         break;
@@ -1368,6 +1494,12 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         break;
     case SYS_recvmsg:
         ret = p ? sys_recvmsg(p, a1, a2, a3) : -EBADF;
+        break;
+    case SYS_sendmmsg:
+        ret = p ? sys_sendmmsg(p, a1, a2, a3, a4) : -EBADF;
+        break;
+    case SYS_recvmmsg:
+        ret = p ? sys_recvmmsg(p, a1, a2, a3, a4, a5) : -EBADF;
         break;
     case SYS_shutdown:
         ret = p ? sys_shutdown_sock(p, a1, a2) : -EBADF;

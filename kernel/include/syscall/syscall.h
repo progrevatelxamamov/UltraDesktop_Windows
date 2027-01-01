@@ -297,6 +297,8 @@ int64_t sys_recvfrom(struct process *p, uint64_t fd, uint64_t buf,
                      uint64_t addrlen_addr);
 int64_t sys_sendmsg(struct process *p, uint64_t fd, uint64_t msg, uint64_t flags);
 int64_t sys_recvmsg(struct process *p, uint64_t fd, uint64_t msg, uint64_t flags);
+int64_t sys_sendmmsg(struct process *p, uint64_t fd, uint64_t vec, uint64_t vlen, uint64_t flags);
+int64_t sys_recvmmsg(struct process *p, uint64_t fd, uint64_t vec, uint64_t vlen, uint64_t flags, uint64_t timeout);
 int64_t sys_socketpair(struct process *p, uint64_t domain, uint64_t type,
                        uint64_t protocol, uint64_t sv);
 int64_t sys_poll(struct process *p, uint64_t fds, uint64_t nfds,
