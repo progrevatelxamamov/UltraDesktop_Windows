@@ -11,6 +11,8 @@
 #include <klog.h>
 #include <cpu/msr.h>
 #include <services/globaltimeservice.h>
+#include <uacpi/uacpi.h>
+#include <uacpi/sleep.h>
 
 extern void syscall_entry_asm(void);
 
@@ -988,6 +990,10 @@ static int64_t fcntl_lock(struct process *p, thread_t *cur,
     return process_lock_apply(ofd->path, owner, type, s, e);
 }
 
+/* nodename/domainname для uname (sethostname/setdomainname). */
+static char g_hostname[65] = "ultradesktop";
+static char g_domainname[65];
+
 int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6,
                          struct syscall_regs *regs)
@@ -1689,8 +1695,10 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         char uts[65 * 6];
         memset(uts, 0, sizeof(uts));
         memcpy(uts + 0 * 65, "UltraDesktop", 12);
+        memcpy(uts + 1 * 65, g_hostname, strlen(g_hostname));
         memcpy(uts + 2 * 65, "0.1", 3);
         memcpy(uts + 4 * 65, "x86_64", 6);
+        memcpy(uts + 5 * 65, g_domainname, strlen(g_domainname));
         ret = sys_copy_to_user(p, (void *)(uintptr_t)a1, uts, sizeof(uts));
         break;
     }
@@ -2268,6 +2276,126 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         /* Подкачки нет: не root -> EPERM, root -> EINVAL (раздел не найден). */
         ret = (!p || p->cred.euid != 0) ? -EPERM : -EINVAL;
         break;
+    case SYS_adjtimex:
+    case SYS_clock_adjtime: {
+        /* struct timex (208 Б). Параметры NTP не применяются; возвращаем состояние часов:
+           TIME_OK (0), время из RTC. Изменение режимов - только root. */
+        uint8_t tx[208];
+        uint32_t modes;
+        uint64_t addr = (nr == SYS_adjtimex) ? a1 : a2;
+        int64_t sec_us[2];
+        if (!p) {
+            ret = -EPERM;
+            break;
+        }
+        if (nr == SYS_clock_adjtime && (int)a1 != 0) { /* только CLOCK_REALTIME */
+            ret = -EINVAL;
+            break;
+        }
+        if (!addr || sys_copy_from_user(p, tx, (const void *)(uintptr_t)addr, sizeof(tx)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        memcpy(&modes, tx, 4);
+        if (modes != 0 && p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        {
+            uint64_t now = sys_realtime_ns();
+            sec_us[0] = (int64_t)(now / 1000000000ULL);
+            sec_us[1] = (int64_t)((now % 1000000000ULL) / 1000ULL);
+        }
+        memset(tx, 0, sizeof(tx));
+        memcpy(tx + 72, sec_us, 16); /* time: struct timeval */
+        ret = sys_copy_to_user(p, (void *)(uintptr_t)addr, tx, sizeof(tx)) ? -EFAULT : 0;
+        break;
+    }
+    case SYS_clock_settime: {
+        int64_t ts[2];
+        if (!p || p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        if ((int)a1 != 0) { /* только CLOCK_REALTIME */
+            ret = -EINVAL;
+            break;
+        }
+        if (sys_copy_from_user(p, ts, (const void *)(uintptr_t)a2, sizeof(ts)) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL) {
+            ret = -EINVAL;
+            break;
+        }
+        time_set_realtime_epoch(ts[0]);
+        ret = 0;
+        break;
+    }
+    case SYS_sethostname:
+    case SYS_setdomainname: {
+        char *dst = (nr == SYS_sethostname) ? g_hostname : g_domainname;
+        char tmp[65];
+        if (!p || p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        if (a2 > 64) {
+            ret = -EINVAL;
+            break;
+        }
+        if (a2 && sys_copy_from_user(p, tmp, (const void *)(uintptr_t)a1, (size_t)a2) != 0) {
+            ret = -EFAULT;
+            break;
+        }
+        memset(dst, 0, 65);
+        if (a2)
+            memcpy(dst, tmp, (size_t)a2);
+        ret = 0;
+        break;
+    }
+    case SYS_reboot: {
+        /* LINUX_REBOOT_MAGIC1 = 0xfee1dead; magic2 - один из допустимых. Только root. */
+        uint32_t m1 = (uint32_t)a1, m2 = (uint32_t)a2, cmd = (uint32_t)a3;
+        uacpi_status st;
+        if (!p || p->cred.euid != 0) {
+            ret = -EPERM;
+            break;
+        }
+        if (m1 != 0xfee1deadu ||
+            (m2 != 672274793u && m2 != 85072278u && m2 != 369367448u && m2 != 537993216u)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (cmd == 0x01234567u || cmd == 0xA1B2C3D4u) { /* RESTART, RESTART2 */
+            st = uacpi_reboot();
+            ret = (st == UACPI_STATUS_OK) ? 0 : -EIO;
+            break;
+        }
+        if (cmd == 0x4321FEDCu) { /* POWER_OFF */
+            st = uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5);
+            if (st != UACPI_STATUS_OK) {
+                ret = -EIO;
+                break;
+            }
+            __asm__ volatile("cli");
+            st = uacpi_enter_sleep_state(UACPI_SLEEP_STATE_S5);
+            ret = -EIO; /* при успехе сюда не возвращаемся */
+            break;
+        }
+        if (cmd == 0xCDEF0123u) { /* HALT */
+            __asm__ volatile("cli");
+            for (;;)
+                __asm__ volatile("hlt");
+        }
+        if (cmd == 0x89ABCDEFu || cmd == 0) { /* CAD_ON / CAD_OFF: Ctrl+Alt+Del не ведётся */
+            ret = 0;
+            break;
+        }
+        ret = -EINVAL;
+        break;
+    }
     case SYS_utime:
     case SYS_utimes:
         ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;

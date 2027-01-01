@@ -264,6 +264,12 @@ struct syscall_regs {
 #define SYS_restart_syscall 219
 #define SYS_swapon          167
 #define SYS_swapoff         168
+#define SYS_adjtimex        159
+#define SYS_clock_adjtime   305
+#define SYS_clock_settime   227
+#define SYS_sethostname     170
+#define SYS_setdomainname   171
+#define SYS_reboot          169
 #define SYS_membarrier      324
 #define SYS_geteuid         107
 #define SYS_getegid         108
