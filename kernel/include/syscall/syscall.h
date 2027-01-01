@@ -216,6 +216,15 @@ struct syscall_regs {
 #define SYS_close_range     436
 #define SYS_openat2         437
 #define SYS_faccessat2      439
+#define SYS_utime           132
+#define SYS_utimes          235
+#define SYS_getgroups       115
+#define SYS_setgroups       116
+#define SYS_setreuid        113
+#define SYS_setregid        114
+#define SYS_getpriority     140
+#define SYS_setpriority     141
+#define SYS_clock_getres    229
 #define SYS_geteuid         107
 #define SYS_getegid         108
 #define SYS_sync            162
