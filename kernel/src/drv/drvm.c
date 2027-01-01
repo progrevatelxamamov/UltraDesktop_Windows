@@ -304,3 +304,10 @@ void drvm_global_devices_update(void) {
     pdupdate();
     drvm_init();
 }
+void drvm_foreach(void (*cb)(driver_t *drv, void *ctx), void *ctx)
+{
+    for (uint64_t i = 0; i < DRIVERS_MAX_COUNT; i++) {
+        if (drivers[i])
+            cb(drivers[i], ctx);
+    }
+}
