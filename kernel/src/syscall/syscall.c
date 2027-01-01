@@ -672,19 +672,12 @@ static void free_string_array(char **arr, int n)
     free(arr);
 }
 
-static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
-                          uint64_t argv_addr, uint64_t envp_addr,
-                          struct syscall_regs *regs)
+/* execve с уже разрешённым абсолютным путём (общая часть execve и execveat). */
+static int64_t sys_execve_abs(struct process *p, thread_t *cur, const char *apath,
+                              uint64_t argv_addr, uint64_t envp_addr,
+                              struct syscall_regs *regs)
 {
-    char upath[512];
-    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
-                              sizeof(upath));
-    if (r < 0)
-        return r;
-    char apath[512];
-    r = sys_make_absolute(p, upath, apath, sizeof(apath));
-    if (r < 0)
-        return r;
+    int r;
     int argc = 0, envc = 0;
     char **kargv = copy_user_string_array(p, argv_addr, &argc);
     char **kenvp = copy_user_string_array(p, envp_addr, &envc);
@@ -719,6 +712,22 @@ static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
     regs->user_rsp = rsp;
     regs->r11 = 0x202;
     return 0;
+}
+
+static int64_t sys_execve(struct process *p, thread_t *cur, uint64_t path_addr,
+                          uint64_t argv_addr, uint64_t envp_addr,
+                          struct syscall_regs *regs)
+{
+    char upath[512];
+    int r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr,
+                              sizeof(upath));
+    if (r < 0)
+        return r;
+    char apath[512];
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
+    if (r < 0)
+        return r;
+    return sys_execve_abs(p, cur, apath, argv_addr, envp_addr, regs);
 }
 
 static int64_t sys_fork(struct process *p, struct syscall_regs *regs)
@@ -1073,6 +1082,81 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = p ? sys_execve(p, cur, a1, a2, a3, regs) : -EINVAL;
         if (ret == 0)
             signal_reset_on_exec(p);
+        break;
+    case SYS_execveat: {
+        /* execveat(dirfd, path, argv, envp, flags): AT_EMPTY_PATH (0x1000) -> fexecve по fd */
+        char rel[512], apath[600];
+        int r;
+        if (!p) {
+            ret = -EINVAL;
+            break;
+        }
+        if (a5 & ~(0x100ull | 0x1000ull)) {
+            ret = -EINVAL;
+            break;
+        }
+        r = sys_strncpy_from_user(p, rel, (const char *)(uintptr_t)a2, sizeof(rel));
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        if (rel[0] == '/' || ((int64_t)a1 == -100 && rel[0])) {
+            r = sys_make_absolute(p, rel, apath, sizeof(apath));
+        } else if (!rel[0]) {
+            struct open_file_desc *ofd = process_fd_get(p, (int)a1);
+            if (!(a5 & 0x1000ull)) {
+                r = -ENOENT;
+            } else if (!ofd) {
+                r = -EBADF;
+            } else if (!ofd->path[0]) {
+                r = -ENOENT;
+            } else {
+                strncpy(apath, ofd->path, sizeof(apath) - 1);
+                apath[sizeof(apath) - 1] = 0;
+                r = 0;
+            }
+        } else {
+            struct open_file_desc *ofd = process_fd_get(p, (int)a1);
+            char joined[600];
+            if (!ofd) {
+                r = -EBADF;
+            } else if (!ofd->path[0]) {
+                r = -ENOTDIR;
+            } else {
+                size_t dn = strlen(ofd->path);
+                size_t rn = strlen(rel);
+                if (dn + 1 + rn + 1 > sizeof(joined)) {
+                    r = -ENAMETOOLONG;
+                } else {
+                    memcpy(joined, ofd->path, dn);
+                    joined[dn] = '/';
+                    memcpy(joined + dn + 1, rel, rn + 1);
+                    r = sys_make_absolute(p, joined, apath, sizeof(apath));
+                }
+            }
+        }
+        if (r < 0) {
+            ret = r;
+            break;
+        }
+        ret = sys_execve_abs(p, cur, apath, a3, a4, regs);
+        if (ret == 0)
+            signal_reset_on_exec(p);
+        break;
+    }
+    case SYS_membarrier:
+        /* Барьер на все CPU требует IPI на другие процессоры, здесь их нет.
+           QUERY честно возвращает 0 (команд нет), библиотеки откатываются на запасной путь. */
+        if (a2 != 0) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((int)a1 == 0) {
+            ret = 0;
+            break;
+        }
+        ret = -ENOSYS;
+        break;
         break;
     case SYS_fork:
         ret = p ? sys_fork(p, regs) : -ENOMEM;

@@ -231,6 +231,8 @@ struct syscall_regs {
 #define SYS_capget          125
 #define SYS_capset          126
 #define SYS_sched_getparam  143
+#define SYS_execveat        322
+#define SYS_membarrier      324
 #define SYS_geteuid         107
 #define SYS_getegid         108
 #define SYS_sync            162
