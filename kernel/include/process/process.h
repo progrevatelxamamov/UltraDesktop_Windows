@@ -246,6 +246,20 @@ int process_child_wait(struct process *parent, uint64_t pid, int *code_out,
    *stop_out = signo остановки (0 - нет). Возврат как у process_child_wait,
    плюс 2 = ребёнок остановлен (WUNTRACED). */
 #define PROCESS_WAIT_NOWAIT 0x01000000 /* waitid WNOWAIT: не собирать ребёнка */
+/* Блокировки записей (fcntl F_SETLK): тип 0=RDLCK, 1=WRLCK, 2=UNLCK; [start,end). */
+struct process_lock_info {
+    int type;
+    int64_t start;
+    int64_t end;
+    uint64_t owner;
+};
+bool process_lock_find_conflict(const char *path, uint64_t owner, int type,
+                                int64_t start, int64_t end,
+                                struct process_lock_info *out);
+int process_lock_apply(const char *path, uint64_t owner, int type,
+                       int64_t start, int64_t end);
+void process_lock_release_owner(uint64_t owner);
+void process_lock_release_path(uint64_t owner, const char *path);
 int process_child_wait_full(struct process *parent, uint64_t pid, int options,
                             int *code_out, uint64_t *pid_out, int *sig_out,
                             int *stop_out, uint64_t *cpu_ns_out);
