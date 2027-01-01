@@ -122,10 +122,18 @@ static void blk_root_list(struct vfs_virt_lister *l, void *ctx)
     disk_foreach(blk_root_cb, l);
 }
 
+/* Подсистемы: каждая в своём файле. */
+void vfs_sysfs_pci_register(void);
+void vfs_sysfs_net_register(void);
+void vfs_sysfs_misc_register(void);
+
 void vfs_sysfs_register(void)
 {
     vfs_virt_file(VIRT_FS_SYS, "devices/system/cpu/online", gen_cpu_online, NULL);
     vfs_virt_file(VIRT_FS_SYS, "devices/system/cpu/present", gen_cpu_online, NULL);
     vfs_virt_dir(VIRT_FS_SYS, "block", blk_root_list, NULL);
     battery_sysfs_register();
+    vfs_sysfs_pci_register();
+    vfs_sysfs_net_register();
+    vfs_sysfs_misc_register();
 }

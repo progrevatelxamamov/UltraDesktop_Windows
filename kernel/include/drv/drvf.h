@@ -98,4 +98,9 @@ uint64_t pci_bar_address(const device_t *dev, int bar_idx);
 enum device_type pci_classify(uint8_t class_code, uint8_t subclass,
                                      uint8_t prog_if);
 
+/* Обход реестра устройств для /sys: cb вызывается для каждой занятой записи. */
+void drvf_foreach(void (*cb)(device_t *d, void *ctx), void *ctx);
+/* Устройство по стабильному handle (не меняется между сканами). NULL, если нет. */
+device_t *drvf_by_handle(uint32_t handle);
+
 #endif

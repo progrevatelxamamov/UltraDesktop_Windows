@@ -28,4 +28,7 @@ void match_driver(device_t *dev);
 void drvm_init(void);
 void drvm_global_devices_update(void);
 
+/* Обход зарегистрированных драйверов (для /sys/bus/pci/drivers). */
+void drvm_foreach(void (*cb)(driver_t *drv, void *ctx), void *ctx);
+
 #endif

@@ -414,3 +414,19 @@ void drvf_init(void) {
     // Physical devices initialization
     pdinit_pci();
 }
+void drvf_foreach(void (*cb)(device_t *d, void *ctx), void *ctx)
+{
+    for (int i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
+        if (drvs_des[i])
+            cb(&drvs[i], ctx);
+    }
+}
+
+device_t *drvf_by_handle(uint32_t handle)
+{
+    for (int i = 0; i < DRV_DEVICES_MAX_COUNT; i++) {
+        if (drvs_des[i] && drvs[i].handle == handle)
+            return &drvs[i];
+    }
+    return NULL;
+}
