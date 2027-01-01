@@ -990,6 +990,34 @@ static int64_t fcntl_lock(struct process *p, thread_t *cur,
     return process_lock_apply(ofd->path, owner, type, s, e);
 }
 
+/* Расширенные атрибуты (xattr) в VFS не поддерживаются. Путь проверяем на существование:
+   нет пути -> ENOENT, есть -> ENOTSUP (как у ФС без xattr). follow=0 для l*-вызовов. */
+static int64_t xattr_path_check(struct process *p, uint64_t path_addr, int follow)
+{
+    char upath[256], apath[512];
+    struct vfs_stat st;
+    int r;
+    if (!p)
+        return -EFAULT;
+    r = sys_strncpy_from_user(p, upath, (const char *)(uintptr_t)path_addr, sizeof(upath));
+    if (r < 0)
+        return r;
+    r = sys_make_absolute(p, upath, apath, sizeof(apath));
+    if (r < 0)
+        return r;
+    r = follow ? vfs_stat(apath, &st) : vfs_lstat(apath, &st);
+    if (r < 0)
+        return -ENOENT;
+    return -ENOTSUP;
+}
+
+static int64_t xattr_fd_check(struct process *p, uint64_t fd)
+{
+    if (!p || !process_fd_get(p, (int)fd))
+        return -EBADF;
+    return -ENOTSUP;
+}
+
 /* nodename/domainname для uname (sethostname/setdomainname). */
 static char g_hostname[65] = "ultradesktop";
 static char g_domainname[65];
@@ -2396,6 +2424,24 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
         ret = -EINVAL;
         break;
     }
+    case SYS_setxattr:
+    case SYS_getxattr:
+    case SYS_listxattr:
+    case SYS_removexattr:
+        ret = xattr_path_check(p, a1, 1);
+        break;
+    case SYS_lsetxattr:
+    case SYS_lgetxattr:
+    case SYS_llistxattr:
+    case SYS_lremovexattr:
+        ret = xattr_path_check(p, a1, 0);
+        break;
+    case SYS_fsetxattr:
+    case SYS_fgetxattr:
+    case SYS_flistxattr:
+    case SYS_fremovexattr:
+        ret = xattr_fd_check(p, a1);
+        break;
     case SYS_utime:
     case SYS_utimes:
         ret = p ? sys_at_common(p, nr, a1, a2, a3, a4, a5, a6) : -EFAULT;
