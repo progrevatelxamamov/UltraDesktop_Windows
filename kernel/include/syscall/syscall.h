@@ -282,6 +282,16 @@ struct syscall_regs {
 #define SYS_removexattr     197
 #define SYS_lremovexattr    198
 #define SYS_fremovexattr    199
+#define SYS_semget          64
+#define SYS_semop           65
+#define SYS_semctl          66
+#define SYS_msgget          68
+#define SYS_msgsnd          69
+#define SYS_msgrcv          70
+#define SYS_msgctl          71
+#define SYS_semtimedop      220
+int64_t sys_sysv_ipc(struct process *p, uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
+                     uint64_t a4, uint64_t a5);
 #define SYS_membarrier      324
 #define SYS_geteuid         107
 #define SYS_getegid         108
